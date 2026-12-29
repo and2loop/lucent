@@ -316,6 +316,9 @@ def look_of_stock_gnome():
     check("lucent-mode night did not reach GTK", four.dconf(INTERFACE + "icon-theme") == "'Lucent3D-dark'"
           and four.dconf(BUTTONS) == "':'" and "gtk-application-prefer-dark-theme=true"
           in (four.home / ".config/gtk-3.0/settings.ini").read_text())
+    # Adwaita-dark is not part of GTK 3: naming it leaves its dialogs light at night.
+    check("night is not Adwaita with a dark preference", four.dconf(INTERFACE + "gtk-theme") == "'Adwaita'"
+          and four.dconf(INTERFACE + "color-scheme") == "'prefer-dark'")
     four.session(("lucent-session-restore",))
     check("the look is not the former one after leaving Niri", four.look() == installed)
 

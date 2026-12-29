@@ -220,10 +220,12 @@ apply_gtk() {
   local mode="$1" schemeName themeName iconSet dark d
   keep_former_look
   if [ "$mode" = night ]; then
-    schemeName=prefer-dark; themeName=Adwaita-dark; iconSet=Lucent3D-dark; dark=true
+    schemeName=prefer-dark; iconSet=Lucent3D-dark; dark=true
   else
-    schemeName=prefer-light; themeName=Adwaita; iconSet=Lucent3D; dark=false
+    schemeName=prefer-light; iconSet=Lucent3D; dark=false
   fi
+  # GTK 3 ships no theme called Adwaita-dark: asking for it falls back to light.
+  themeName=Adwaita
   d=/org/gnome/desktop/interface
   if ! { timeout 5 dconf write "$d/color-scheme" "'$schemeName'" &&
          timeout 5 dconf write "$d/gtk-theme" "'$themeName'" &&
