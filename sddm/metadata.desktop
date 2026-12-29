@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[SddmGreeterTheme]
+Name=Lucent
+Description=Lucent glass login theme (day and night)
+Description[es]=Tema de inicio de sesión de cristal Lucent (día y noche)
+Author=Lucent contributors
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=lucent
+Theme-API=2.0
+QtVersion=6

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Switch to the next power profile.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+case "$(powerprofilesctl get)" in
+  power-saver) next=balanced from=0 to=1 label=$(tx "Equilibrado" "Balanced") ;;
+  balanced) next=performance from=1 to=2 label=$(tx "Rendimiento" "Performance") ;;
+  *) next=power-saver from=2 to=0 label=$(tx "Ahorro de energía" "Power saver") ;;
+esac
+# Not every machine has a performance profile.
+if [ "$next" = performance ] && ! powerprofilesctl list | grep -q performance; then
+  next=power-saver from=1 to=0 label=$(tx "Ahorro de energía" "Power saver")
+fi
+powerprofilesctl set "$next"
+shell_ipc osd profile "$from" "$to" >/dev/null ||
+  notify-send -a Energy -u low -t 1800 -i battery "$(tx "Modo de energía" "Power mode")" "$label" || true

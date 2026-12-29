@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=udiskie: USB automount and notifications
+PartOf=graphical-session.target
+After=graphical-session.target lucent-shell.service
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+
+[Service]
+ExecStart=@BINDIR@/lucent-run udiskie --automount --notify --smart-tray
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

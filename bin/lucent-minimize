@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Minimise a window (the focused one by default) to the workspace named "minimized".
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+id="${1:-}"
+if [ -z "$id" ]; then
+  id=$(niri msg --json focused-window | jq -r '.id // empty')
+fi
+[ -n "$id" ] || exit 0
+
+# The last empty, unnamed and unfocused workspace of the window's display.
+candidate() {
+  jq -r --argjson win "$2" '
+    ($win.workspace_id) as $wid
+    | (.[] | select(.id == $wid) | .output) as $out
+    | ([.[] | select(.output == $out and .id != $wid and (.is_focused | not)
+                      and .active_window_id == null and .name == null)]
+       | sort_by(.idx) | last | .idx) // empty
+  ' <<<"$1" | head -n 1
+}
+
+workspaces=$(niri msg --json workspaces)
+minimized=$(jq -r '.[] | select(.name == "minimized") | .id' <<<"$workspaces" | head -n 1)
+if [ -z "$minimized" ]; then
+  window=$(niri msg --json windows | jq -c --argjson id "$id" '.[] | select(.id == $id)')
+  [ -n "$window" ] || exit 0
+  target=$(candidate "$workspaces" "$window")
+  if [ -z "$target" ]; then
+    current=$(jq -r --argjson win "$window" '.[] | select(.id == $win.workspace_id) | .idx' <<<"$workspaces" | head -n 1)
+    [ -n "$current" ] || exit 0
+    niri msg action move-window-to-workspace --window-id "$id" --focus false "$((current + 1))" || exit 0
+    workspaces=$(niri msg --json workspaces)
+    window=$(niri msg --json windows | jq -c --argjson id "$id" '.[] | select(.id == $id)')
+    target=$(candidate "$workspaces" "$window")
+    [ -n "$target" ] || exit 0
+  fi
+  niri msg action set-workspace-name --workspace "$target" minimized
+fi
+
+niri msg action move-window-to-workspace --window-id "$id" --focus false minimized

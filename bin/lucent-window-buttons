@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Hide the window buttons GTK applications draw, which Niri has no use for. The
+# former layout comes back with lucent-session-restore.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+[ -s "${XDG_STATE_HOME:-$HOME/.local/state}/lucent/appearance" ] || lucent-session-restore save
+timeout 5 dconf write /org/gnome/desktop/wm/preferences/button-layout "':'"
+for file in "$config/gtk-3.0/settings.ini" "$config/gtk-4.0/settings.ini"; do
+  if [ -f "$file" ] && [ ! -L "$file" ] && grep -q '^gtk-decoration-layout=' "$file"; then
+    sed -i "s|^gtk-decoration-layout=.*|gtk-decoration-layout=:|" "$file"
+  fi
+done

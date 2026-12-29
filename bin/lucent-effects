@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Screen effects (day/night wave, ripple, sunrise): started on demand, quits when idle.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+export QS_DISABLE_CRASH_HANDLER=1
+exec quickshell --path "$LUCENT_SHARE_DIR/effects"

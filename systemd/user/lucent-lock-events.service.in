@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=swayidle: lock before sleep and on request
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+
+[Service]
+ExecStart=@BINDIR@/lucent-run swayidle -w before-sleep '@BINDIR@/lucent-lock' after-resume 'timeout 3 niri msg action power-on-monitors; @BINDIR@/lucent-lock --if-pending' lock '@BINDIR@/lucent-lock'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

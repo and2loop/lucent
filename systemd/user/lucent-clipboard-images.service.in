@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=cliphist: clipboard history (images)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+
+[Service]
+ExecStart=@BINDIR@/lucent-run wl-paste --type image --watch @BINDIR@/lucent-clipboard-save image
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

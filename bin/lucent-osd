@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Volume and brightness keys: change the level and show it on screen.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+level=-1
+limit=0
+volume() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | cut -d' ' -f2; }
+brightness() { brightnessctl -m info | cut -d, -f3; }
+
+case "${1:-}" in
+  raise)
+    before=$(volume || true)
+    wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
+    kind=volume
+    if [ "$before" = 1.00 ]; then limit=1; fi
+    ;;
+  lower)
+    before=$(volume || true)
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+    kind=volume
+    if [ "$before" = 0.00 ]; then limit=-1; fi
+    ;;
+  mute)
+    wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+    kind=volume
+    ;;
+  mic)
+    wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+    kind=mic
+    case "$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@)" in *MUTED*) level=1 ;; *) level=0 ;; esac
+    ;;
+  brightness-raise)
+    before=$(brightness || true)
+    brightnessctl -q set 5%+
+    kind=brightness
+    if [ "$(brightness)" = "$before" ]; then limit=1; fi
+    ;;
+  brightness-lower)
+    before=$(brightness || true)
+    brightnessctl -q -n set 5%-
+    kind=brightness
+    if [ "$(brightness)" = "$before" ]; then limit=-1; fi
+    ;;
+  *)
+    echo "usage: lucent-osd raise|lower|mute|mic|brightness-raise|brightness-lower" >&2
+    exit 2
+    ;;
+esac
+if [ "$kind" = brightness ]; then
+  level=$(brightnessctl -m info | cut -d, -f4 | tr -d '%')
+fi
+if [ "$limit" = 0 ]; then
+  shell_ipc osd level "$kind" "$level" >/dev/null || true
+else
+  shell_ipc osd limit "$kind" "$level" "$limit" >/dev/null || true
+fi

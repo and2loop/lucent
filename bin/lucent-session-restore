@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lucent changes the look of GTK applications, which GNOME, Plasma and the rest
+# read from the same place. This gives every value back when Niri ends.
+#
+#   lucent-session-restore save   remember the current look; run before changing it
+#   lucent-session-restore        put it back
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/lucent"
+# Lines of "dconf KEY VALUE" and "FOLDER KEY VALUE", separated by tabs. UNSET is a
+# key that had no value, which is not the same as an empty one. ABSENT, a file.
+saved="$state/appearance"
+UNSET=__UNSET__ ABSENT=__ABSENT__
+TAB=$'\t'
+
+interface=/org/gnome/desktop/interface
+buttons=/org/gnome/desktop/wm/preferences/button-layout
+dconf_keys=("$buttons" "$interface"/{color-scheme,gtk-theme,icon-theme,cursor-theme,cursor-size,font-name})
+ini_folders=(gtk-3.0 gtk-4.0)
+ini_keys=(gtk-application-prefer-dark-theme gtk-icon-theme-name gtk-decoration-layout)
+
+warn() { echo "lucent-session-restore: $*" >&2; }
+
+# only: nobody but Lucent writes this value. maybe: the user could have chosen it.
+written_by_lucent() { # KEY VALUE
+  case "${1##*/} $2" in
+    "icon-theme 'Lucent3D"* | "button-layout ':'" | "gtk-icon-theme-name Lucent3D"* | "gtk-decoration-layout :") echo only ;;
+    "color-scheme 'prefer-"* | "gtk-theme 'Adwaita'" | "gtk-theme 'Adwaita-dark'" | "cursor-theme 'Bibata-Modern-Ice'" | \
+      "cursor-size 24" | "font-name 'Source Sans 3 10'" | \
+      "gtk-application-prefer-dark-theme true" | "gtk-application-prefer-dark-theme false") echo maybe ;;
+  esac
+}
+
+saved_value() { # GROUP KEY: fails when nothing is saved
+  local line
+  line=$(grep -F -m 1 -- "$1$TAB$2$TAB" "$saved" 2>/dev/null) || return 1
+  printf '%s' "${line#"$1$TAB$2$TAB"}"
+}
+
+ini_file() { echo "$config/$1/settings.ini"; }
+ini_read() { # FILE KEY
+  local line
+  if line=$(grep -m 1 -- "^$2=" "$1" 2>/dev/null); then printf '%s' "${line#*=}"; else printf '%s' "$UNSET"; fi
+}
+
+# The value to give back. After a session that ended without restoring, what is
+# there now is Lucent's and the value saved back then still counts.
+former_value() { # GROUP KEY CURRENT
+  local origin
+  origin=$(written_by_lucent "$2" "$3")
+  if [ -n "$origin" ] && saved_value "$1" "$2"; then return 0; fi
+  if [ "$origin" = only ]; then printf '%s' "$UNSET"; else printf '%s' "$3"; fi
+}
+
+save() {
+  local key folder file value new
+  mkdir -p "$state"
+  new=$(mktemp "$state/.appearance.XXXXXX")
+  {
+    if command -v dconf >/dev/null 2>&1; then
+      for key in "${dconf_keys[@]}"; do
+        # A key that cannot be read is left out, and so never overwritten later.
+        value=$(timeout 3 dconf read "$key" 2>/dev/null) || continue
+        printf 'dconf\t%s\t%s\n' "$key" "$(former_value dconf "$key" "${value:-$UNSET}")"
+      done
+    fi
+    for folder in "${ini_folders[@]}"; do
+      file=$(ini_file "$folder")
+      if [ ! -e "$file" ] || saved_value "$folder" "$ABSENT" >/dev/null; then printf '%s\t%s\t\n' "$folder" "$ABSENT"; fi
+      for key in "${ini_keys[@]}"; do
+        printf '%s\t%s\t%s\n' "$folder" "$key" "$(former_value "$folder" "$key" "$(ini_read "$file" "$key")")"
+      done
+    done
+  } >"$new"
+  mv -f -- "$new" "$saved"
+}
+
+ini_restore() { # FILE KEY VALUE
+  local new line written=0
+  [ "$(ini_read "$1" "$2")" != "$3" ] || return 0
+  new=$(mktemp "$1.XXXXXX")
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == "$2="* ]]; then
+      [ "$3" != "$UNSET" ] && [ "$written" = 0 ] || continue
+      line="$2=$3" written=1
+    fi
+    printf '%s\n' "$line"
+  done <"$1" >"$new"
+  # The key was taken out meanwhile: back to where GTK looks for it.
+  if [ "$3" != "$UNSET" ] && [ "$written" = 0 ]; then sed -i "0,/^\[Settings\]/s//&\n$2=${3//[&\/\\]/\\&}/" "$new"; fi
+  cat -- "$new" >"$1"
+  rm -f -- "$new"
+}
+
+# Without the block of accent colours. A file that held nothing else goes away.
+css_restore() {
+  local rest
+  grep -qxF '/* lucent-mode: start */' "$1" || return 0
+  rest=$(sed '/^\/\* lucent-mode: start \*\/$/,/^\/\* lucent-mode: end \*\/$/d' "$1")
+  if [ -n "${rest//[[:space:]]/}" ]; then printf '%s\n' "$rest" >"$1"; else rm -f -- "$1"; fi
+}
+
+restore() {
+  local group key value folder file wrapper failed=0
+  if [ -r "$saved" ]; then
+    while IFS=$TAB read -r group key value; do
+      if [ "$group" = dconf ]; then
+        command -v dconf >/dev/null 2>&1 || continue
+        if [ "$value" = "$UNSET" ]; then timeout 3 dconf reset "$key" || failed=1
+        else timeout 3 dconf write "$key" "$value" || failed=1; fi
+      else
+        file=$(ini_file "$group")
+        [ -f "$file" ] && [ ! -L "$file" ] && [ "$key" != "$ABSENT" ] || continue
+        ini_restore "$file" "$key" "$value"
+      fi
+    done <"$saved"
+  fi
+  for folder in "${ini_folders[@]}"; do
+    file=$(ini_file "$folder")
+    if saved_value "$folder" "$ABSENT" >/dev/null && [ -f "$file" ] && [ ! -L "$file" ] &&
+      ! grep -qvE '^(\[Settings\])?[[:space:]]*$' "$file"; then rm -f -- "$file"; fi
+    if [ -f "$config/$folder/gtk.css" ] && [ ! -L "$config/$folder/gtk.css" ]; then css_restore "$config/$folder/gtk.css"; fi
+    rmdir -- "$config/$folder" 2>/dev/null || true
+  done
+  # Outside Niri the Dolphin wrapper undoes the Kvantum theme.
+  wrapper="$LUCENT_SHARE_DIR/kvantum/lucent-dolphin"
+  if [ -d "$config/Kvantum" ] && [ -f "$wrapper" ]; then
+    XDG_CURRENT_DESKTOP=none LUCENT_DOLPHIN=true "$BASH" "$wrapper" || warn "could not restore Dolphin"
+  fi
+  if [ "$failed" = 1 ]; then
+    # Kept, to be tried again at the next login.
+    warn "dconf did not answer: the look of GTK applications is not restored yet"
+    return 1
+  fi
+  rm -f -- "$saved"
+}
+
+case "${1:-restore}" in
+  save | restore) ;;
+  *) echo "usage: lucent-session-restore [save]" >&2; exit 2 ;;
+esac
+mkdir -p "$state"
+if [ "${1:-restore}" = restore ] && [ -d "$LUCENT_CONF_DIR" ]; then
+  # Let a change of mode that is still running finish first.
+  exec 9>"$LUCENT_CONF_DIR/.lockscreen"
+  flock -w 5 9 || true
+fi
+exec 7>"$state/.appearance.lock"
+flock -w 5 7 || true
+"${1:-restore}"

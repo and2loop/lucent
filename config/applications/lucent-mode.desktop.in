@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Day / night mode
+Name[es]=Modo día / noche
+Comment=Switch between day and night until the next 08:00 or 20:00
+Comment[es]=Cambia entre día y noche hasta las 08:00 o las 20:00
+Exec=@BINDIR@/lucent-mode
+Icon=preferences-desktop-theme
+Categories=Settings;
+Terminal=false
+StartupNotify=false

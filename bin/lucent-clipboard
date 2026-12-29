@@ -1,0 +1,491 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Clipboard history on top of cliphist: list, paste, pin, expire.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+umask 077
+RUN="${XDG_RUNTIME_DIR:?missing XDG_RUNTIME_DIR}"
+CACHE="$RUN/lucent-clip-cache"
+FOLDER=$LUCENT_CONF_DIR
+FIXED="$FOLDER/clipboard-pinned.json"
+CONF="$FOLDER/clipboard.conf"
+DATA="${XDG_CACHE_HOME:-$HOME/.cache}/cliphist"
+META="$DATA/lucent-entries"
+TIMINGS="$DATA/lucent-timings"
+WIDTH_VIEW=240
+WIDTH_TEXT=600
+SAMPLE=8000
+MAX_THUMBNAILS=40
+MAX_FIXED=40
+
+conf() {
+  local v=""
+  if [ -r "$CONF" ]; then
+    v=$(sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*([^#[:space:]]+).*$/\1/p" "$CONF" | tail -n 1)
+  fi
+  printf '%s' "${v:-$2}"
+}
+
+maximum() {
+  local v
+  v=$(conf maximum 200)
+  [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]] || v=200
+  printf '%s' "$v"
+}
+
+expiry() {
+  local v
+  v=$(conf expiry 7d)
+  if [ "$v" = never ] || [ "$v" = session ]; then
+    printf '%s' "$v"
+  elif [[ "$v" =~ ^[1-9][0-9]{0,3}[hd]$ ]]; then
+    printf '%s' "$v"
+  elif [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    printf '%sd' "$v"
+  else
+    echo "lucent-clipboard: invalid expiry $v in $CONF; using 7d" >&2
+    printf '7d'
+  fi
+}
+
+seconds_of_expiry() {
+  local v
+  v=$(expiry)
+  case "$v" in
+    never | session) echo 0 ;;
+    *h) echo $(( ${v%h} * 3600 )) ;;
+    *d) echo $(( ${v%d} * 86400 )) ;;
+  esac
+}
+
+ch() { cliphist -preview-width "$WIDTH_VIEW" "$@"; }
+notifyUser() { notify-send -a Clipboard -u low -t 2500 -i edit-paste -- "$@" || true; }
+
+prepare() {
+  mkdir -p "$CACHE" "$META"
+  chmod 700 "$CACHE" "$META"
+}
+
+TMP_JOB=""
+TMP_PIN=""
+clean_tmp() {
+  [ -z "${TMP_JOB:-}" ] || rm -rf -- "${TMP_JOB:?}"
+  [ -z "${TMP_PIN:-}" ] || rm -f -- "${TMP_PIN:?}"
+}
+trap clean_tmp EXIT
+
+with_latch() {
+  local rc=0
+  exec 9>"$RUN/lucent-clipboard.lock"
+  flock -w 15 9
+  new_session
+  "$@" || rc=$?
+  exec 9>&-
+  return "$rc"
+}
+
+numeric() { [[ "${1:-}" =~ ^[0-9]+$ ]] || { echo "lucent-clipboard: invalid id ${1:-}" >&2; exit 2; }; }
+hexa() { [[ "${1:-}" =~ ^[0-9a-f]{16}$ ]] || { echo "lucent-clipboard: invalid pinned id ${1:-}" >&2; exit 2; }; }
+
+# shellcheck disable=SC2016
+JQ_COMMON='
+  def trimmed: sub("^\\s+"; "") | sub("\\s+$"; "");
+  def as_card: sub("^([ \\t\\r]*\\n)+"; "") | sub("\\s+$"; "") | gsub("\\r"; "") | gsub("\\t"; "  ");
+  def looks_like_code:
+    . as $s | ($s | split("\n")) as $l
+    | ([$l[] | select(test("([{};]|=>)\\s*$")
+          or test("^\\s*(def|class|function|fn|const|let|var|export|return|#include|#!/)\\b")
+          or test("^\\s*(from \\S+ )?import \\S+")
+          or test(";\\s*(do|then)\\s*$|^\\s*(done|fi|esac)\\s*$")
+          or test("^\\s*(if|elif|else|for|while|with|try|except)\\b.*:\\s*$"))] | length) as $n
+    | (($l | length) > 1 and $n >= 2 and ($n * 4) >= ($l | length))
+      or (($l | length) > 2 and ($s | test("\\{[ \\t]*\n")) and ($s | test("\n[ \\t]*\\}[;,)]?$")))
+      or (($s | test("^[\\{\\[][\\s\\S]*[\\}\\]]$")) and ($s | test("\"[^\"\\n]*\"\\s*:")))
+      or (($l | length) == 1 and (
+            (($s | test("^(sudo|nix|nixos-rebuild|git|cd|docker|systemctl|journalctl|curl|wget|npm|pnpm|uv|cargo|cmake|python3?|ssh|scp|rsync|cliphist|niri) [-./~]?[a-zA-Z]"))
+              and (($s | split(" ") | length) <= 5 or ($s | test(" --?[a-zA-Z]|[/|=#~]"))))
+            or ($s | test("^[A-Za-z_][A-Za-z0-9_.-]*\\s*=\\s*\\S.*;(\\s*(#|//).*)?$"))))
+      or (($s | test(" [|] \\S")) and ($s | test("(^|[ \\n])(grep|sed|awk|head|tail|jq|xargs|sort|cut|tr)( |$)")));
+  def classify:
+    trimmed as $s
+    | if ($s | test("^(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(rgb|hsl)a?\\([0-9., %/]+\\))$")) then "color"
+      elif ($s | test("^((https?|ftp|file)://|mailto:|www\\.)\\S+$"; "i")) then "link"
+      elif ($s | looks_like_code) then "code"
+      else "text" end;
+'
+
+create_meta() {
+  local id=$1 tmp h bytes chars lines is_uri=0
+  [ -e "$META/$id.uri" ] && is_uri=1
+  tmp=$(mktemp "$META/.tmp.XXXXXX")
+  if ! cliphist decode <<<"$id"$'\t' >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  h=$(sha256sum <"$tmp" | cut -c1-16)
+  bytes=$(stat -c %s "$tmp")
+  chars=$(wc -m <"$tmp")
+  lines=$(grep -c '' "$tmp" || true)
+  if head -c "$SAMPLE" "$tmp" | jq -R -s -c --arg h "$h" --argjson id "$id" --argjson bytes "$bytes" \
+    --argjson chars "$chars" --argjson lines "$lines" --argjson boxWidth "$WIDTH_TEXT" --argjson sample "$SAMPLE" \
+    --argjson isUri "$is_uri" "$JQ_COMMON"'
+      as_card as $t | ($t | trimmed) as $s
+      | {id: $id, h: $h, x: $t[0:$boxWidth], k: (if $isUri == 1 then "file" else ($t | classify) end),
+         c: (if $bytes <= $sample then ($s | length) else $chars end),
+         l: (if $bytes <= $sample then ($s | split("\n") | length) else $lines end)}' >"$tmp.json"; then
+    mv -f "$tmp.json" "$META/$id.json"
+  else
+    rm -f "$tmp.json"
+  fi
+  rm -f "$tmp"
+}
+
+text_disguised() {
+  [[ $(cliphist decode <<<"$1"$'\t' 2>/dev/null | head -c 15 | tr -d '\0') == '[[ binary data ' ]]
+}
+
+reconcile() {
+  local fresh="${1:-0}" mode="${2:-}" items nowTime ttl id t remainder first=1 expired="" kept=""
+  items=$(ch list 2>/dev/null) || return 0
+  nowTime="${LUCENT_NOW_EPOCH:-$(date +%s)}"
+  ttl=$(seconds_of_expiry)
+
+  local -A saved_at=() live=()
+  if [ -r "$TIMINGS" ]; then
+    while IFS=$'\t' read -r id t; do
+      if [[ "$id" =~ ^[0-9]+$ && "$t" =~ ^[0-9]+$ ]]; then saved_at[$id]=$t; fi
+    done <"$TIMINGS"
+  fi
+
+  local -a texts=()
+  while IFS=$'\t' read -r id remainder; do
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    t="${saved_at[$id]:-$nowTime}"
+    if [ "$first" = 1 ] && [ "$fresh" = 1 ]; then
+      t=$nowTime
+      rm -f "$META/$id.json" "$META/$id.img" "$META/$id.uri" "$CACHE/$id".*
+      if [ "$mode" = uri-list ]; then : >"$META/$id.uri"; fi
+    fi
+    first=0
+    if [ "$ttl" -gt 0 ] && [ $((nowTime - t)) -ge "$ttl" ]; then
+      expired+="$id"$'\t\n'
+      continue
+    fi
+    live[$id]=1
+    kept+="$id"$'\t'"$t"$'\n'
+    if [[ ! "$remainder" =~ ^\[\[\ binary\ data\  ]]; then
+      texts+=("$id")
+    elif [ ! -e "$META/$id.img" ]; then
+      if [ -s "$META/$id.json" ] || text_disguised "$id"; then texts+=("$id"); else : >"$META/$id.img"; fi
+    fi
+  done <<<"$items"
+
+  if [ -n "$expired" ]; then
+    printf '%s' "$expired" | cliphist delete
+  fi
+  t=$(mktemp "$DATA/.lucent-timings.XXXXXX")
+  printf '%s' "$kept" >"$t"
+  mv -f "$t" "$TIMINGS"
+
+  local f base
+  for f in "$META"/*.json "$META"/*.img "$META"/*.uri "$CACHE"/*; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"
+    [ -n "${live[${base%%.*}]:-}" ] || rm -f "$f"
+  done
+  for id in "${texts[@]}"; do
+    [ -s "$META/$id.json" ] || create_meta "$id"
+  done
+}
+
+last_id() { { ch list 2>/dev/null || true; } | awk -F'\t' 'NR == 1 { print $1 }'; }
+
+store_no_latch() {
+  local mode="${1:-}" before after max
+  max=$(maximum)
+  before=$(last_id)
+  cliphist -max-items "$max" -max-dedupe-search "$max" store
+  after=$(last_id)
+  if [ "$before" != "$after" ]; then
+    reconcile 1 "$mode"
+  else
+    reconcile 0
+    if [ "$mode" = uri-list ] && [ -n "$after" ] && [ ! -e "$META/$after.uri" ]; then
+      : >"$META/$after.uri"
+      rm -f "$META/$after.json"
+      create_meta "$after"
+    fi
+  fi
+}
+
+cmd_store() {
+  prepare
+  with_latch store_no_latch "${1:-}"
+}
+
+cmd_expire() {
+  prepare
+  with_latch reconcile 0
+}
+
+fixed_json() {
+  if [ -s "$FIXED" ] && jq -e 'type == "array"' "$FIXED" >/dev/null 2>&1; then
+    cat "$FIXED"
+  else
+    echo '[]'
+  fi
+}
+
+save_fixed() {
+  local tmp
+  mkdir -p "$FOLDER"
+  tmp=$(mktemp "$FOLDER/.clipboard-pinned.XXXXXX")
+  cat >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$FIXED"
+}
+
+enumerate_no_latch() {
+  reconcile 0
+
+  local items n_img=0 id remainder path
+  items=$(ch list 2>/dev/null || true)
+  TMP_JOB=$(mktemp -d "$RUN/.lucent-list.XXXXXX")
+  local job="$TMP_JOB"
+
+  : >"$job/lookup"
+  while IFS=$'\t' read -r id remainder; do
+    [ -n "$id" ] || continue
+    if [[ "$remainder" =~ ^\[\[\ binary\ data\ [^\ ]+\ [^\ ]+\ ([a-z0-9]+) ]]; then
+      [ ! -s "$META/$id.json" ] || continue
+      [ "$n_img" -lt "$MAX_THUMBNAILS" ] || continue
+      n_img=$((n_img + 1))
+      path="$CACHE/$id.${BASH_REMATCH[1]}"
+      if [ ! -s "$path" ]; then
+        cliphist decode <<<"$id"$'\t' >"$path" 2>/dev/null || rm -f "$path"
+      fi
+      if [ -s "$path" ]; then printf '%s\t%s\n' "$id" "$path" >>"$job/lookup"; fi
+    fi
+  done <<<"$items"
+
+  printf '%s' "$items" >"$job/items"
+  for path in "$META"/*.json; do
+    if [ -e "$path" ]; then cat "$path"; fi
+  done >"$job/meta"
+  fixed_json >"$job/pinned"
+  : >"$job/timings"
+  if [ -r "$TIMINGS" ]; then cp "$TIMINGS" "$job/timings"; fi
+
+  jq -n -c \
+    --rawfile items "$job/items" --rawfile lookup "$job/lookup" --rawfile timings "$job/timings" \
+    --slurpfile meta "$job/meta" --slurpfile pinned "$job/pinned" \
+    --arg expiry "$(expiry)" \
+    --argjson boxWidth "$WIDTH_VIEW" --argjson textWidth "$WIDTH_TEXT" --argjson sample "$SAMPLE" "$JQ_COMMON"'
+    def one_line: gsub("[\\n\\r\\t]+"; " ") | gsub(" +"; " ") | sub("^ "; "") | sub(" $"; "") | .[0:$boxWidth];
+    def pairs: split("\n") | map(select(. != "") | split("\t") | {(.[0]): .[1]}) | add // {};
+    ($lookup | pairs) as $mini
+    | ($timings | pairs) as $date
+    | (reduce $meta[] as $m ({}; .[$m.id | tostring] = $m)) as $payload
+    | $pinned[0] as $f
+    | (reduce $f[] as $p ({}; .[$p.id] = true)) as $wasPinned
+    | {
+        expiry: $expiry,
+        pinned: ($f | map(
+          . as $p
+          | ($p.text[0:$sample] | as_card) as $t
+          | {id: $p.id, kindName: "text", type: (if $p.mime == "text/uri-list" then "file" else ($t | classify) end), view: ($t | one_line), text: $t[0:$textWidth],
+             chars: ($p.text | trimmed | length), lines: ($t | split("\n") | length),
+             t: 0, thumbnailPath: "", isPinnedEntry: true})),
+        recent: ($items | split("\n") | map(select(. != "")
+          | (index("\t")) as $i
+          | (.[0:$i]) as $id
+          | (.[$i+1:]) as $remainder
+          | (($date[$id] // "0") | tonumber) as $t
+          | if ($payload[$id] == null) and ($remainder | test("^\\[\\[ binary data [^ ]+ [^ ]+ [a-z0-9]+")) then
+              ($remainder | capture("^\\[\\[ binary data (?<sizeText>[0-9.]+ [KMG]?i?B) (?<format>[a-z0-9]+)( (?<boxWidth>[0-9]+)x(?<boxHeight>[0-9]+))? \\]\\]")) as $m
+              | {id: ($id | tonumber), kindName: "picture", type: "picture",
+                 view: ("Image " + ($m.format | ascii_upcase) + (if $m.boxWidth then " · " + $m.boxWidth + "×" + $m.boxHeight else "" end) + " · " + $m.sizeText),
+                 text: "", chars: 0, lines: 0, t: $t,
+                 format: ($m.format | ascii_upcase), sizeText: $m.sizeText,
+                 boxWidth: (($m.boxWidth // "0") | tonumber), boxHeight: (($m.boxHeight // "0") | tonumber),
+                 thumbnailPath: ($mini[$id] // ""), isPinnedEntry: false}
+            else
+              ($payload[$id] // {h: "", x: $remainder, k: ($remainder | classify), c: ($remainder | length), l: 1}) as $d
+              | {id: ($id | tonumber), kindName: "text", type: $d.k, view: ($remainder | one_line),
+                 text: $d.x, chars: $d.c, lines: $d.l, t: $t, thumbnailPath: "",
+                 isPinnedEntry: ($wasPinned[$d.h] == true), pinId: $d.h}
+            end))
+      }'
+}
+
+list_entries() {
+  prepare
+  with_latch enumerate_no_latch
+}
+
+line_of() { ch list | grep -E "^$1"$'\t' | head -n 1; }
+
+PASTE_KIND=""
+prepare_paste_no_latch() {
+  local id=$1 line
+  line=$(line_of "$id") || true
+  [ -n "$line" ] || { echo "lucent-clipboard: no entry $id" >&2; exit 1; }
+  if [ -e "$META/$id.uri" ]; then
+    PASTE_KIND="text/uri-list"
+  elif [ ! -s "$META/$id.json" ] && [[ "$line" =~ $'\t'\[\[\ binary\ data\ [^\ ]+\ [^\ ]+\ ([a-z0-9]+) ]]; then
+    PASTE_KIND="image/${BASH_REMATCH[1]}"
+    case "${BASH_REMATCH[1]}" in
+      jpg) PASTE_KIND="image/jpeg" ;;
+      svg) PASTE_KIND="image/svg+xml" ;;
+    esac
+  else
+    PASTE_KIND="text/plain;charset=utf-8"
+  fi
+  TMP_PIN=$(mktemp "$RUN/.lucent-paste.XXXXXX")
+  cliphist decode <<<"$line" >"$TMP_PIN"
+}
+
+cmd_paste() {
+  numeric "${1:-}"
+  prepare
+  with_latch prepare_paste_no_latch "$1"
+  wl-copy --type "$PASTE_KIND" <"$TMP_PIN" >/dev/null 2>&1 9>&-
+}
+
+prepare_paste_fixed_no_latch() {
+  local matches
+  matches=$(fixed_json | jq -r --arg id "$1" 'map(select(.id == $id)) | length')
+  [ "$matches" -gt 0 ] || { echo "lucent-clipboard: no pinned entry $1" >&2; exit 1; }
+  PASTE_KIND=$(fixed_json | jq -r --arg id "$1" 'map(select(.id == $id))[0].mime // "text/plain;charset=utf-8"')
+  TMP_PIN=$(mktemp "$RUN/.lucent-paste.XXXXXX")
+  fixed_json | jq -j --arg id "$1" 'map(select(.id == $id))[0].text' >"$TMP_PIN"
+}
+
+cmd_paste_fixed() {
+  hexa "${1:-}"
+  with_latch prepare_paste_fixed_no_latch "$1"
+  wl-copy --type "$PASTE_KIND" <"$TMP_PIN" >/dev/null 2>&1 9>&-
+}
+
+pin_no_latch() {
+  local line id mime=""
+  line=$(line_of "$1") || true
+  [ -n "$line" ] || { echo "lucent-clipboard: no entry $1" >&2; exit 1; }
+  if [ ! -s "$META/$1.json" ] && [[ "$line" =~ $'\t'\[\[\ binary\ data ]]; then
+    notifyUser "$(tx "Solo se pueden fijar textos" "Only text can be pinned")"
+    exit 0
+  fi
+  [ -e "$META/$1.uri" ] && mime="text/uri-list"
+  TMP_PIN=$(mktemp "$RUN/.lucent-pin.XXXXXX")
+  cliphist decode <<<"$line" >"$TMP_PIN"
+  id=$(sha256sum <"$TMP_PIN" | cut -c1-16)
+  fixed_json | jq --arg id "$id" --arg mime "$mime" --rawfile text "$TMP_PIN" --argjson max "$MAX_FIXED" '
+    (map(select(.id != $id))) as $remainder
+    | ([({id: $id, text: $text} + (if $mime != "" then {mime: $mime} else {} end))] + $remainder)[0:$max]' | save_fixed
+}
+
+cmd_pin() {
+  numeric "${1:-}"
+  prepare
+  with_latch pin_no_latch "$1"
+}
+
+unpin_no_latch() {
+  fixed_json | jq --arg id "$1" 'map(select(.id != $id))' | save_fixed
+}
+
+cmd_unpin() {
+  hexa "${1:-}"
+  with_latch unpin_no_latch "$1"
+}
+
+erase_no_latch() {
+  local line
+  line=$(line_of "$1") || true
+  if [ -n "$line" ]; then
+    cliphist delete <<<"$line"
+  fi
+  rm -f -- "$CACHE/$1".* "$META/$1.json" "$META/$1.img" "$META/$1.uri"
+}
+
+cmd_remove() {
+  numeric "${1:-}"
+  prepare
+  with_latch erase_no_latch "$1"
+}
+
+empty_no_latch() {
+  cliphist wipe
+  rm -f "$CACHE"/* "$META"/*.json "$META"/*.img "$META"/*.uri "$TIMINGS"
+}
+
+cmd_clear() {
+  prepare
+  with_latch empty_no_latch
+}
+
+MARK_SESSION="$RUN/lucent-clipboard-session"
+new_session() {
+  [ "$(expiry)" = session ] && [ ! -e "$MARK_SESSION" ] || return 0
+  prepare
+  empty_no_latch
+  : >"$MARK_SESSION"
+}
+
+close_session_no_latch() {
+  [ "$(expiry)" = session ] || return 0
+  empty_no_latch
+  rm -f -- "${MARK_SESSION:?}"
+}
+
+cmd_close_session() {
+  prepare
+  with_latch close_session_no_latch
+}
+
+retention_no_latch() {
+  local remainder=""
+  [ ! -f "$CONF" ] || remainder=$(grep -vE '^[[:space:]]*expiry[[:space:]]*=' "$CONF" || true)
+  { [ -z "$remainder" ] || printf '%s\n' "$remainder"; printf 'expiry=%s\n' "$1"; } >"$CONF.tmp"
+  mv -f -- "${CONF:?}.tmp" "${CONF:?}"
+}
+
+cmd_retention() {
+  case "${1:-}" in
+    7d | 30d | session) ;;
+    *) echo "lucent-clipboard: invalid retention ${1:-}" >&2; exit 2 ;;
+  esac
+  prepare
+  mkdir -p "$FOLDER"
+  : >"$MARK_SESSION"
+  with_latch retention_no_latch "$1"
+  cmd_expire
+}
+
+cmd_toggle() {
+  shell_ipc clipboard toggle ||
+    notifyUser "$(tx "El panel del portapapeles no responde" "The clipboard panel isn't responding")" "$(tx "Reinicia la shell: systemctl --user restart lucent-shell" "Restart the shell: systemctl --user restart lucent-shell")"
+}
+
+case "${1:-}" in
+  list) list_entries ;;
+  store) cmd_store "${2:-}" ;;
+  expire) cmd_expire ;;
+  paste) cmd_paste "${2:-}" ;;
+  paste-pinned) cmd_paste_fixed "${2:-}" ;;
+  pin) cmd_pin "${2:-}" ;;
+  unpin) cmd_unpin "${2:-}" ;;
+  remove) cmd_remove "${2:-}" ;;
+  clear) cmd_clear ;;
+  retention) cmd_retention "${2:-}" ;;
+  end-session) cmd_close_session ;;
+  toggle) cmd_toggle ;;
+  *)
+    echo "Usage: lucent-clipboard list | store | expire | paste <id> | paste-pinned <id> | pin <id> | unpin <id> | remove <id> | clear | retention 7d|30d|session | end-session | toggle" >&2
+    exit 2
+    ;;
+esac

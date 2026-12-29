@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Capture an area or the screen and annotate it with Satty.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+dirName="${LUCENT_CAPTURES:-$HOME/Pictures/Screenshots}"
+mkdir -p "$dirName"
+mode="${1:-region}"
+
+setaside() { exec 8>"$SCREEN_LOCK"; flock -s -w 5 8 || true; }
+
+case "$mode" in
+  region)
+    sleep 0.3
+    setaside
+    geo=$(slurp -d) || exit 0
+    [ -n "$geo" ] || exit 0
+    capture=(grim -g "$geo" -)
+    ;;
+  screen)
+    setaside
+    capture=(grim -)
+    ;;
+  *)
+    echo "Usage: lucent-annotate-capture [region|screen]" >&2
+    exit 2
+    ;;
+esac
+
+{ "${capture[@]}"; flock -u 8; } | satty --filename - \
+  --output-filename "$dirName/capture-annotated-%Y-%m-%d_%H-%M-%S.png" \
+  --copy-command wl-copy \
+  --actions-on-enter save-to-clipboard \
+  --save-after-copy \
+  --early-exit

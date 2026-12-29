@@ -1,0 +1,26 @@
+SPDX-License-Identifier: MIT
+With -D (no damage tracking) wf-recorder requests the next frame as soon as it has the previous one;
+niri paints it inside that request, so it saturates and animations stall while recording.
+Fix: without damage tracking, pace captures at the -r rate (60/s by default).
+Tested with wf-recorder 0.6.0 and niri 26.04. Local patch, not submitted upstream.
+
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1390,6 +1390,17 @@
+             std::this_thread::sleep_for(std::chrono::microseconds(500));
+         }
+ 
++        // Without damage tracking some compositors (niri) copy the frame right away inside the
++        // request, so asking again as soon as it is ready starves their animations. Pace the loop.
++        if (!use_damage)
++        {
++            static auto next_request = std::chrono::steady_clock::now();
++            const auto period = std::chrono::nanoseconds(1000000000ll /
++                (params.framerate > 0 ? params.framerate : 60));
++            std::this_thread::sleep_until(next_request);
++            next_request = std::max(next_request + period, std::chrono::steady_clock::now());
++        }
++
+         buffer_copy_done = false;
+         request_next_frame();
+ 

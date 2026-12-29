@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Blueman Applet
+Comment=Bluetooth pairing agent without a tray icon
+Icon=blueman
+Exec=blueman-applet
+NoDisplay=true
+Terminal=false
+NotShowIn=GNOME;COSMIC;

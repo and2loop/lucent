@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Kill the process of the focused window.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+json=$(niri msg --json focused-window)
+pid=$(jq -r '.pid // empty' <<<"$json")
+title=$(jq -r '.title // .app_id // "window"' <<<"$json")
+[ -n "$pid" ] || exit 0
+name=$(ps -o comm= -p "$pid" || true)
+case "$name" in
+  "" | niri | xwayland-satel* | .xwayland-sate*)
+    notify-send -a Windows -u low "$(tx "No se puede forzar el cierre" "Cannot force quit")" "$(tx "Ciérrala con Meta+Q" "Close it with Meta+Q")" || true
+    exit 0
+    ;;
+esac
+kill -KILL "$pid"
+notify-send -a Windows -u low -t 2500 "$(tx "Ventana cerrada a la fuerza" "Window force quit")" "$title" || true

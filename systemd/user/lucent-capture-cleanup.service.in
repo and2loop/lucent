@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Deletes screenshots older than 30 days
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/lucent-capture cleanup

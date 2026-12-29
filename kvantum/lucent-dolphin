@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Dolphin with the Lucent AB glass theme, only inside Niri. Qt receives the
+# platform theme and the style as arguments, so no environment variable leaks to
+# other applications. A window that is already open keeps the theme it started
+# with (qt6ct does not reload); new ones follow the current palette and mode.
+#
+# Environment (all optional):
+#   LUCENT_DOLPHIN          real Dolphin executable
+#   LUCENT_DIR              shell state (mode, palette, reduce-transparency)
+#   LUCENT_KVANTUM_THEMES   directory written by generate_kvantum.py
+set -euo pipefail
+
+warn() { echo "lucent-dolphin: $*" >&2; }
+
+self="${BASH_SOURCE[0]}"
+config="${XDG_CONFIG_HOME:-${HOME:?}/.config}"
+data="${XDG_DATA_HOME:-${HOME:?}/.local/share}"
+state="${LUCENT_DIR:-$config/lucent}"
+kvantum="$config/Kvantum/kvantum.kvconfig"
+qt6ct="$config/qt6ct/qt6ct.conf"
+qt6ct_default=$'[Appearance]\nstyle=kvantum\ncustom_palette=false\nstandard_dialogs=default'
+dolphinrc="$config/dolphinrc"
+
+real_dolphin() {
+  local candidate
+  if [ -n "${LUCENT_DOLPHIN:-}" ]; then
+    echo "$LUCENT_DOLPHIN"
+    return 0
+  fi
+  while IFS= read -r candidate; do
+    if [ ! "$candidate" -ef "$self" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done < <(type -aP dolphin || true)
+  return 1
+}
+
+word() { tr -cd 'a-z0-9-' 2>/dev/null < "$state/$1" || true; }
+
+theme_dir() {
+  local root here
+  here=$(dirname -- "$(readlink -f -- "$self")")
+  for root in "${LUCENT_KVANTUM_THEMES:-}" "$data/lucent/kvantum" "$here/themes" \
+    "${LUCENT_SHARE_DIR:+$LUCENT_SHARE_DIR/kvantum/themes}"; do
+    if [ -n "$root" ] && [ -f "$root/$1/$1.kvconfig" ] && [ -f "$root/$1/$1.svg" ]; then
+      echo "$root"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Replaces a file in one step.
+put() {
+  local tmp
+  tmp=$(mktemp "${2:?}.XXXXXX") || return 1
+  cat -- "${1:?}" > "$tmp" && mv -f -- "$tmp" "${2:?}"
+}
+
+setting_of_dolphin() { # GROUP KEY
+  kreadconfig6 --file "$config/dolphinrc" --group "$1" --key "$2" 2>/dev/null || true
+}
+
+apply_theme() {
+  local mode palette glass name root tmp ext icons
+  mode=$(word mode)
+  [ "$mode" = night ] || mode=day
+  palette=$(word palette)
+  glass="LucentAB-${palette:-clear-sky}-$mode"
+  if ! root=$(theme_dir "$glass"); then
+    glass="LucentAB-clear-sky-$mode"
+    root=$(theme_dir "$glass") || { warn "no themes found; run generate_kvantum.py"; return 1; }
+  fi
+  name=$glass
+  case "$(word reduce-transparency)" in
+    1 | true | yes | on) if theme_dir "$glass-opaque" >/dev/null; then name="$glass-opaque"; fi ;;
+  esac
+  root=$(theme_dir "$name") || return 1
+
+  if [ -L "$kvantum" ] || [ -L "$config/Kvantum/$name" ]; then
+    warn "Kvantum configuration is a link; left untouched"
+    return 1
+  fi
+  mkdir -p "$config/Kvantum/$name" "$data/color-schemes" "$config/qt6ct" || return 1
+  for ext in kvconfig svg; do
+    put "$root/$name/$name.$ext" "$config/Kvantum/$name/$name.$ext" || return 1
+  done
+  if [ -f "$root/$glass.colors" ]; then
+    put "$root/$glass.colors" "$data/color-schemes/$glass.colors" || return 1
+  fi
+
+  # Keep the choice the user had, to give it back outside Niri.
+  if [ -f "$kvantum" ] && [ ! -e "$kvantum.before-lucent" ] && ! grep -q '^theme=LucentAB-' "$kvantum"; then
+    cp -- "${kvantum:?}" "${kvantum:?}.before-lucent" || return 1
+  fi
+  tmp=$(mktemp "$kvantum.XXXXXX") || return 1
+  printf '[General]\ntheme=%s\n' "$name" > "$tmp" && mv -f -- "$tmp" "$kvantum" || return 1
+
+  if [ ! -e "$qt6ct" ]; then
+    printf '%s\n' "$qt6ct_default" > "$qt6ct" && : > "$config/qt6ct/.made-by-lucent" || return 1
+  fi
+
+  # Dolphin paints the selection in its view with the KDE accent, not Kvantum's,
+  # and takes its icons from KDE's settings. Icons the user chose are respected.
+  if command -v kwriteconfig6 >/dev/null && [ ! -L "$dolphinrc" ]; then
+    if [ -f "$dolphinrc" ] && [ ! -e "$dolphinrc.before-lucent" ] && ! grep -qE '^ColorScheme=LucentAB-|^Theme=Lucent3D' "$dolphinrc"; then
+      cp -- "${dolphinrc:?}" "${dolphinrc:?}.before-lucent" || warn "could not keep a copy of dolphinrc"
+    fi
+    kwriteconfig6 --file dolphinrc --group UiSettings --key ColorScheme "$glass" ||
+      warn "could not write dolphinrc"
+    icons=Lucent3D
+    [ "$mode" = day ] || icons=Lucent3D-dark
+    case "$(setting_of_dolphin Icons Theme)" in
+      "" | Lucent3D*) kwriteconfig6 --file dolphinrc --group Icons --key Theme "$icons" || warn "could not write dolphinrc" ;;
+    esac
+  fi
+}
+
+# Only Lucent's two settings go: Dolphin keeps the rest of its state in the same
+# file. Done without KDE's tools, which may not be in PATH when a session ends.
+restore_dolphinrc() {
+  local former="" tmp
+  [ -f "$dolphinrc" ] && [ ! -L "$dolphinrc" ] || return 0
+  if [ -f "$dolphinrc.before-lucent" ]; then
+    former=$(awk '/^\[/ { group = $0 } group == "[UiSettings]" && /^ColorScheme=/ { print; exit }' "$dolphinrc.before-lucent")
+  fi
+  if grep -qE '^ColorScheme=LucentAB-|^Theme=Lucent3D' "$dolphinrc"; then
+    tmp=$(mktemp "$dolphinrc.XXXXXX") || return 1
+    # A group left with nothing in it goes too.
+    FORMER=$former awk '
+      function flush() { if (group == "" || body != "" || !cut) printf "%s%s", group, blank body; group = body = blank = ""; cut = 0 }
+      /^\[/ { flush(); group = $0 "\n"; next }
+      /^ColorScheme=LucentAB-/ { cut = 1; if (ENVIRON["FORMER"] != "") body = body ENVIRON["FORMER"] "\n"; next }
+      /^Theme=Lucent3D/ { cut = 1; next }
+      /^$/ && body == "" { blank = blank "\n"; next }
+      { body = body $0 "\n" }
+      END { flush() }' "$dolphinrc" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if grep -q '[^[:space:]]' "$tmp"; then cat -- "$tmp" > "$dolphinrc"; else rm -f -- "$dolphinrc"; fi
+    rm -f -- "$tmp"
+  fi
+  rm -f -- "$dolphinrc.before-lucent"
+}
+
+restore_qt6ct() {
+  if [ -L "$qt6ct" ]; then return 0; fi
+  if [ -f "$qt6ct.before-lucent" ]; then
+    mv -f -- "$qt6ct.before-lucent" "$qt6ct" || return 1
+  elif [ -f "$qt6ct" ] && [ "$(cat -- "$qt6ct")" = "$qt6ct_default" ]; then
+    rm -f -- "$qt6ct" || return 1
+  elif [ -f "$qt6ct" ] && [ -e "$config/qt6ct/.made-by-lucent" ]; then
+    # Edited since then: only the style goes.
+    sed -i '/^style=kvantum$/d' "$qt6ct" || return 1
+  fi
+  rm -f -- "$config/qt6ct/.made-by-lucent"
+  rmdir -- "$config/qt6ct" 2>/dev/null || true
+}
+
+# Outside Niri nothing of Lucent stays behind.
+restore() {
+  if [ -f "$kvantum" ] && [ ! -L "$kvantum" ] && grep -q '^theme=LucentAB-' "$kvantum"; then
+    if [ -f "$kvantum.before-lucent" ]; then
+      mv -f -- "${kvantum:?}.before-lucent" "${kvantum:?}" || return 1
+    else
+      rm -f -- "${kvantum:?}" || return 1
+    fi
+  fi
+  restore_dolphinrc && restore_qt6ct
+}
+
+dolphin=$(real_dolphin) || { warn "Dolphin is not installed"; exit 127; }
+
+if [ "${XDG_CURRENT_DESKTOP:-}" != niri ]; then
+  restore || warn "could not restore the previous theme"
+  exec "$dolphin" "$@"
+fi
+
+if apply_theme; then
+  exec "$dolphin" -platformtheme qt6ct -style kvantum "$@"
+fi
+exec "$dolphin" "$@"

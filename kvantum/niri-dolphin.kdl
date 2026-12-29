@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Dolphin in AB glass: the Kvantum theme leaves the toolbar, Places and menus
+// translucent and Niri blurs what is behind them. Include this file from
+// config.kdl.
+window-rule {
+    match app-id=r#"^org\.kde\.dolphin$"#
+    // Without this the focus ring would be painted whole beneath the window.
+    draw-border-with-background false
+    background-effect {
+        blur true
+    }
+    popups {
+        // Same radius as the menus of the theme.
+        geometry-corner-radius 12
+        background-effect {
+            blur true
+        }
+    }
+}

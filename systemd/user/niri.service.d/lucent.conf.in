@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Set aside broken includes before Niri reads them; never keeps it from starting.
+[Service]
+ExecStartPre=-@BINDIR@/lucent-session guard

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Clears the session-only clipboard when the session ends
+PartOf=graphical-session.target
+Before=lucent-clipboard-text.service lucent-clipboard-images.service
+X-SwitchMethod=keep-old
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/bin/sh -c :
+ExecStop=@BINDIR@/lucent-clipboard end-session
+
+[Install]
+WantedBy=graphical-session.target

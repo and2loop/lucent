@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pick a colour from the screen and copy it.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+notifyUser() {
+  notify-send -a Color "$@" || true
+}
+
+if ! json=$(niri msg --json pick-color); then
+  notifyUser -i dialog-error "$(tx "No se pudo elegir el color" "Couldn't pick the color")" "$(tx "Vuelve a intentarlo" "Try again")"
+  exit 1
+fi
+
+rgb=$(jq -r 'if . == null then empty else .rgb | map(. * 255 | round) | @tsv end' <<<"$json")
+[ -n "$rgb" ] || exit 0
+read -r r g b <<<"$rgb"
+printf -v hex '#%02X%02X%02X' "$r" "$g" "$b"
+
+if ! printf '%s' "$hex" | wl-copy; then
+  notifyUser -i dialog-error "$(tx "No se pudo copiar el color" "Couldn't copy the color")" "$(tx "$hex · cópialo a mano desde este aviso." "$hex · copy it by hand from this notice.")"
+  exit 1
+fi
+
+dirName="${XDG_RUNTIME_DIR:?}/lucent-color"
+mkdir -p "$dirName"
+sample="$dirName/${hex#\#}.svg"
+printf '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect x="3" y="3" width="90" height="90" rx="22" fill="%s" stroke="gray" stroke-opacity="0.6" stroke-width="3"/></svg>\n' "$hex" >"$sample"
+
+notifyUser -i "$sample" "$(tx "Color copiado" "Color copied")" "$hex · rgb($r, $g, $b)"

@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Lucent's Niri configuration. Generated from niri/config.kdl.in: put your own
+// settings in ~/.config/lucent/user.kdl, which is included last and wins.
+
+input {
+    keyboard {
+        xkb {
+            layout "@KEYBOARD_LAYOUT@"
+            variant "@KEYBOARD_VARIANT@"
+        }
+    }
+    touchpad {
+        tap
+        dwt
+        natural-scroll
+        accel-profile "adaptive"
+        click-method "button-areas"
+        tap-button-map "left-right-middle"
+        scroll-method "two-finger"
+    }
+    mouse {
+        accel-profile "flat"
+    }
+}
+
+cursor {
+    xcursor-theme "Bibata-Modern-Ice"
+    xcursor-size 24
+}
+
+environment {
+    XCURSOR_THEME "Bibata-Modern-Ice"
+    XCURSOR_SIZE "24"
+    QT_QPA_PLATFORMTHEME "gtk3"
+}
+
+switch-events {
+    lid-close { spawn "@BINDIR@/lucent-lid"; }
+}
+
+prefer-no-csd
+
+gestures {
+    hot-corners {
+        off
+    }
+}
+
+screenshot-path "~/Pictures/Screenshots/niri_%Y-%m-%d_%H-%M-%S.png"
+
+layout {
+    gaps 12
+    center-focused-column "never"
+    preset-column-widths {
+        proportion 1.0
+        proportion 0.5
+        proportion 0.66667
+        proportion 0.33333
+    }
+    default-column-width {
+        proportion 1.0
+    }
+    focus-ring {
+        width 2
+        active-gradient from="#6DB3DC" to="#2A78A8"
+        inactive-gradient from="#6DB3DC80" to="#2A78A880"
+    }
+    border {
+        off
+    }
+    shadow {
+        on
+        softness 28
+        spread 4
+        offset x=0 y=5
+        color "#0A2A4255"
+    }
+    struts {
+        left 0
+        right 0
+        top 0
+        bottom 0
+    }
+}
+
+// Written by Settings. Includes are positional: these replace what is above.
+include optional=true "~/.config/lucent/input.kdl"
+include optional=true "~/.config/lucent/outputs.kdl"
+
+include optional=true "~/.config/lucent/border.kdl"
+
+include optional=true "@SHAREDIR@/niri/animations/subtle.kdl"
+include optional=true "~/.config/lucent/animations.kdl"
+
+window-rule {
+    geometry-corner-radius 14
+    clip-to-geometry true
+}
+window-rule {
+    match app-id=r#"^at\.yrlf\.wl_mirror$"#
+    open-focused true
+    open-fullscreen true
+}
+window-rule {
+    match app-id=r#"^(org\.pulseaudio\.pavucontrol|pavucontrol|nm-connection-editor|\.?blueman-manager.*|blueman-manager|polkit-gnome-authentication-agent-1|xdg-desktop-portal-gtk)$"#
+    default-column-width { proportion 0.4; }
+}
+window-rule {
+    match app-id=r#"^(Alacritty|alacritty|foot|footclient|kitty|org\.wezfurlong\.wezterm|com\.mitchellh\.ghostty|xterm|st-256color)$"#
+    default-column-width { proportion 0.5; }
+}
+window-rule {
+    match app-id=r#"^org\.quickshell$"# title=r#"^(Settings|Ajustes)$"#
+    open-floating true
+}
+blur {
+    passes 3
+    offset 2.1
+    noise 0.02
+    saturation 1.65
+}
+
+spawn-at-startup "@BINDIR@/lucent-session" "init"
+
+hotkey-overlay {
+    skip-at-startup
+    hide-not-bound
+}
+
+binds {
+    // --- Apps and launcher ---
+    Mod+Return hotkey-overlay-title="Terminal" { spawn "@BINDIR@/lucent-config" "apps" "open" "terminal"; }
+    Ctrl+Alt+T hotkey-overlay-title=null { spawn "@BINDIR@/lucent-config" "apps" "open" "terminal"; }
+    Mod+E hotkey-overlay-title="Files" { spawn "@BINDIR@/lucent-config" "apps" "open" "files"; }
+    Alt+Space hotkey-overlay-title="Search" { spawn "@BINDIR@/lucent-spotlight"; }
+    Mod+Period hotkey-overlay-title="Emoji & symbols" { spawn "@BINDIR@/lucent-spotlight" ":"; }
+    Mod+N hotkey-overlay-title="Text editor" { spawn "@BINDIR@/lucent-config" "apps" "open" "editor"; }
+    Mod+Shift+N hotkey-overlay-title="Notification history" { spawn "@BINDIR@/lucent-notifications"; }
+    Mod+Ctrl+N hotkey-overlay-title="Go to pop-up notifications" { spawn "@BINDIR@/lucent-notifications" "focus"; }
+    Mod+T hotkey-overlay-title="Go to the dock" { spawn "@BINDIR@/lucent-dock"; }
+    Mod+V hotkey-overlay-title="Clipboard history" { spawn "@BINDIR@/lucent-clipboard" "toggle"; }
+
+    // --- Window focus ---
+    Mod+A hotkey-overlay-title="Column to the left" { focus-column-left; }
+    Mod+Left hotkey-overlay-title=null { focus-column-left; }
+    Mod+D hotkey-overlay-title="Column to the right" { focus-column-right; }
+    Mod+Right hotkey-overlay-title=null { focus-column-right; }
+    Mod+Up hotkey-overlay-title="Window above" { focus-window-up; }
+    Mod+S hotkey-overlay-title="Window below" { focus-window-down; }
+    Mod+Down hotkey-overlay-title=null { focus-window-down; }
+    Mod+Home hotkey-overlay-title="First column" { focus-column-first; }
+    Mod+End hotkey-overlay-title="Last column" { focus-column-last; }
+    Mod+Tab hotkey-overlay-title="Previous window" { focus-window-previous; }
+    Mod+Alt+A hotkey-overlay-title=null { focus-column-left; }
+    Mod+Alt+D hotkey-overlay-title=null { focus-column-right; }
+    Mod+1 hotkey-overlay-title="Column 1…9" { focus-column 1; }
+    Mod+2 hotkey-overlay-title=null { focus-column 2; }
+    Mod+3 hotkey-overlay-title=null { focus-column 3; }
+    Mod+4 hotkey-overlay-title=null { focus-column 4; }
+    Mod+5 hotkey-overlay-title=null { focus-column 5; }
+    Mod+6 hotkey-overlay-title=null { focus-column 6; }
+    Mod+7 hotkey-overlay-title=null { focus-column 7; }
+    Mod+8 hotkey-overlay-title=null { focus-column 8; }
+    Mod+9 hotkey-overlay-title=null { focus-column 9; }
+
+    // --- Move windows and columns ---
+    Mod+Shift+A hotkey-overlay-title="Move window left" { move-column-left; }
+    Mod+Shift+D hotkey-overlay-title="Move window right" { move-column-right; }
+    Mod+Shift+W hotkey-overlay-title="Move window up" { move-window-up; }
+    Mod+Shift+Up hotkey-overlay-title=null { move-window-up; }
+    Mod+Shift+Down hotkey-overlay-title="Move window down" { move-window-down; }
+    Mod+Ctrl+Shift+A hotkey-overlay-title=null { move-column-left; }
+    Mod+Ctrl+Shift+D hotkey-overlay-title=null { move-column-right; }
+    Mod+Shift+Left hotkey-overlay-title="Move left (or to another display)" { move-column-left-or-to-monitor-left; }
+    Mod+Shift+Right hotkey-overlay-title="Move right (or to another display)" { move-column-right-or-to-monitor-right; }
+    Mod+Ctrl+Left hotkey-overlay-title="Add to or remove from column (left)" { consume-or-expel-window-left; }
+    Mod+Ctrl+Right hotkey-overlay-title="Add to or remove from column (right)" { consume-or-expel-window-right; }
+    Mod+Shift+1 hotkey-overlay-title="Send window to column 1…9" { move-column-to-index 1; }
+    Mod+Shift+2 hotkey-overlay-title=null { move-column-to-index 2; }
+    Mod+Shift+3 hotkey-overlay-title=null { move-column-to-index 3; }
+    Mod+Shift+4 hotkey-overlay-title=null { move-column-to-index 4; }
+    Mod+Shift+5 hotkey-overlay-title=null { move-column-to-index 5; }
+    Mod+Shift+6 hotkey-overlay-title=null { move-column-to-index 6; }
+    Mod+Shift+7 hotkey-overlay-title=null { move-column-to-index 7; }
+    Mod+Shift+8 hotkey-overlay-title=null { move-column-to-index 8; }
+    Mod+Shift+9 hotkey-overlay-title=null { move-column-to-index 9; }
+
+    // --- Size and layout ---
+    Mod+R hotkey-overlay-title="Change width" { switch-preset-column-width; }
+    Mod+Shift+R hotkey-overlay-title="Previous width" { switch-preset-column-width-back; }
+    Mod+Ctrl+Plus hotkey-overlay-title="Widen column" { set-column-width "+10%"; }
+    Mod+Ctrl+Minus hotkey-overlay-title="Narrow column" { set-column-width "-10%"; }
+    Mod+Plus hotkey-overlay-title=null { set-column-width "+10%"; }
+    Mod+Minus hotkey-overlay-title=null { set-column-width "-10%"; }
+    Mod+M hotkey-overlay-title="Maximize" { maximize-column; }
+    Mod+Page_Up hotkey-overlay-title="Maximize to edges" { maximize-window-to-edges; }
+    Mod+F hotkey-overlay-title="Full screen" { fullscreen-window; }
+    Mod+Alt+Return hotkey-overlay-title="Center window" { center-column; }
+    Mod+X hotkey-overlay-title="Tabbed column" { toggle-column-tabbed-display; }
+    Mod+Space hotkey-overlay-title="Toggle floating" { toggle-window-floating; }
+    Mod+H hotkey-overlay-title="Minimize window" { spawn "@BINDIR@/lucent-minimize"; }
+    Mod+Q hotkey-overlay-title="Close window" { close-window; }
+    Alt+F4 hotkey-overlay-title=null { close-window; }
+    Mod+Ctrl+Escape hotkey-overlay-title="Force quit window" { spawn "@BINDIR@/lucent-kill-window"; }
+
+    // --- Workspaces ---
+    Mod+Ctrl+Up hotkey-overlay-title="Workspace above" { focus-workspace-up; }
+    Mod+Ctrl+Down hotkey-overlay-title="Workspace below" { focus-workspace-down; }
+    Mod+Ctrl+Shift+Up hotkey-overlay-title="Take window to the workspace above" { move-column-to-workspace-up; }
+    Mod+Ctrl+Shift+Down hotkey-overlay-title="Take window to the workspace below" { move-column-to-workspace-down; }
+
+    // --- Mouse ---
+    Mod+WheelScrollDown cooldown-ms=120 { focus-column-right; }
+    Mod+WheelScrollUp cooldown-ms=120 { focus-column-left; }
+    Mod+WheelScrollRight { focus-column-right; }
+    Mod+WheelScrollLeft { focus-column-left; }
+    Mod+Ctrl+WheelScrollDown cooldown-ms=150 { focus-workspace-down; }
+    Mod+Ctrl+WheelScrollUp cooldown-ms=150 { focus-workspace-up; }
+
+    // --- Views ---
+    Mod+W hotkey-overlay-title="Overview" { toggle-overview; }
+    Mod+G hotkey-overlay-title=null { toggle-overview; }
+
+    // --- Tools ---
+    Mod+Escape hotkey-overlay-title="This shortcut sheet" { show-hotkey-overlay; }
+    Mod+Shift+Apostrophe hotkey-overlay-title="Find a shortcut" { spawn "@BINDIR@/lucent-shortcuts"; }
+    Mod+P hotkey-overlay-title="Displays & projector" { spawn "@BINDIR@/lucent-displays" "menu"; }
+    Mod+Shift+P allow-when-locked=true allow-inhibiting=false hotkey-overlay-title="Turn all displays on" { spawn "@BINDIR@/lucent-displays" "restore-all"; }
+    Mod+Shift+M hotkey-overlay-title="Day / night mode" { spawn "@BINDIR@/lucent-mode"; }
+
+    // --- Screenshots ---
+    Print hotkey-overlay-title="Full screenshot" { spawn "@BINDIR@/lucent-capture" "screen"; }
+    Mod+Shift+S hotkey-overlay-title="Capture an area" { spawn "@BINDIR@/lucent-capture" "region"; }
+    Mod+Alt+S hotkey-overlay-title="Capture and annotate an area" { spawn "@BINDIR@/lucent-annotate-capture" "region"; } // keywords: Satty
+    Mod+Ctrl+Shift+R hotkey-overlay-title="Start or stop recording" { spawn "@BINDIR@/lucent-record" "toggle"; }
+    Mod+Print hotkey-overlay-title="Capture bar" { spawn "@BINDIR@/lucent-capture" "menu"; }
+    Mod+Shift+T hotkey-overlay-title="Copy text from an area" { spawn "@BINDIR@/lucent-capture" "ocr"; } // keywords: OCR
+
+    // --- Media and brightness ---
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "raise"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "lower"; }
+    XF86AudioMute allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "mute"; }
+    XF86AudioMicMute allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "mic"; }
+    XF86MonBrightnessUp allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "brightness-raise"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "@BINDIR@/lucent-osd" "brightness-lower"; }
+    XF86AudioPlay allow-when-locked=true { spawn "playerctl" "play-pause"; }
+    XF86AudioNext allow-when-locked=true { spawn "playerctl" "next"; }
+    XF86AudioPrev allow-when-locked=true { spawn "@BINDIR@/lucent-previous-track"; }
+
+    // --- System ---
+    Mod+L allow-inhibiting=false hotkey-overlay-title="Lock screen" { spawn "@BINDIR@/lucent-lock"; }
+    Mod+B hotkey-overlay-title="Change power mode" { spawn "@BINDIR@/lucent-power-profile"; }
+    Ctrl+Alt+Delete hotkey-overlay-title="Log out / shut down" { spawn "@BINDIR@/lucent-session" "menu"; }
+    Mod+Shift+Delete hotkey-overlay-title=null { spawn "@BINDIR@/lucent-session" "menu"; }
+}
+
+// Your own settings: last, so they win over everything above.
+include optional=true "~/.config/lucent/user.kdl"

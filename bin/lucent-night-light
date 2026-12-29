@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Night light with the colour temperature chosen in Settings.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+kelvin=$(head -c 4 "$LUCENT_CONF_DIR/night-temperature" 2>/dev/null || true)
+case "$kelvin" in [2-5][0-9][0-9][0-9] | 6000) ;; *) kelvin=5400 ;; esac
+exec wlsunset -S 07:00 -s 20:00 -t "$kelvin" -T 6500

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Window animations
+Name[es]=Animaciones de ventanas
+Exec=@BINDIR@/lucent-mode animations
+Icon=preferences-desktop-effects
+Categories=Settings;
+Terminal=false
+NoDisplay=true

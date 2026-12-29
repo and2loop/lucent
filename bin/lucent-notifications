@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Toggle the notification history, or focus the pop-ups with `focus`.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+case "${1:-}" in
+  focus) shell_ipc notifications focus >/dev/null || true ;;
+  *) shell_ipc notifications toggle >/dev/null || true ;;
+esac

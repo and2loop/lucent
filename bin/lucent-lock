@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lock the session. --if-pending finishes a lock that suspending interrupted.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+pending="${XDG_RUNTIME_DIR:?}/lucent-lockscreen-pending"
+if [ "${1:-}" = --if-pending ] && [ ! -e "$pending" ]; then exit 0; fi
+: 2>/dev/null >"$pending" || true
+
+if swaylock_running && sleep 1 && swaylock_running; then
+  hold_effects
+else
+  lucent-lock-glass
+fi
+rm -f "$pending"

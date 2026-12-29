@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Session start-up and end: init | menu | guard.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+# init: bring the settings up to date and apply the mode of this hour.
+session_init() {
+  lucent-migrate || true
+  lucent-mode apply || true
+
+  # Left by `guard`; the notice waits for the shell to listen.
+  local rejected="$LUCENT_CONF_DIR/user-kdl-rejected"
+  [ -e "$rejected" ] || return 0
+  for _ in $(seq 60); do
+    if notify-send -a Lucent -u critical -i dialog-warning \
+      "$(tx "Se han apartado tus ajustes de Niri" "Your Niri settings were set aside")" \
+      "$(tx "Tenían un error. Están en" "They had an error. They are in") ~/.config/lucent/user.kdl.bad" 2>/dev/null; then
+      rm -f -- "${rejected:?}"
+      break
+    fi
+    sleep 1
+  done
+}
+
+# menu: the shell's own dialog; wlogout only if the shell is not running. Its
+# files are refreshed first, in case the language has changed.
+session_menu() {
+  if shell_ipc session toggle >/dev/null; then return 0; fi
+  lucent-mode menu || true
+  # wlogout stretches its cards over the screen, so the margins give them their size.
+  local width height
+  local -a margins=()
+  if read -r width height < <(niri msg -j focused-output 2>/dev/null |
+    jq -r '.logical | select(. != null) | "\(.width) \(.height)"' 2>/dev/null); then
+    local across=$(((width - 1000) / 2)) down=$(((height - 230) / 2))
+    [ "$across" -ge 24 ] || across=24
+    [ "$down" -ge 24 ] || down=24
+    margins=(-L "$across" -R "$across" -T "$down" -B "$down")
+  fi
+  exec wlogout -b 5 "${margins[@]}" --layout "$LUCENT_CONF_DIR/wlogout/layout" --css "$LUCENT_CONF_DIR/wlogout/style.css"
+}
+
+# guard: niri tolerates missing include files but not broken ones, so set those
+# aside before it starts.
+session_guard() {
+  local name file main user
+  for name in border.kdl animations.kdl input.kdl outputs.kdl; do
+    file="$LUCENT_CONF_DIR/$name"
+    [ -e "$file" ] || continue
+    niri validate -c "$file" >/dev/null 2>&1 || mv -f --backup=numbered -T -- "$file" "$file.bad"
+  done
+  # user.kdl may only make sense next to the rest, so it is judged with the whole
+  # configuration, and set aside only when that is valid without it.
+  user="$LUCENT_CONF_DIR/user.kdl"
+  main="${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.kdl"
+  [ -e "$user" ] && [ -e "$main" ] || return 0
+  if niri validate -c "$main" >/dev/null 2>&1; then return 0; fi
+  mv -f --backup=numbered -T -- "$user" "$user.bad"
+  if niri validate -c "$main" >/dev/null 2>&1; then
+    : >"$LUCENT_CONF_DIR/user-kdl-rejected"
+  else
+    mv -f -T -- "$user.bad" "$user"
+  fi
+}
+
+case "${1:-}" in
+  init) session_init ;;
+  menu) session_menu ;;
+  guard) session_guard ;;
+  *)
+    echo "usage: lucent-session init|menu|guard" >&2
+    exit 2
+    ;;
+esac

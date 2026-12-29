@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Start the first Polkit authentication agent found; each distribution keeps it elsewhere.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+for agent in "${LUCENT_POLKIT_AGENT:-}" \
+  /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
+  /usr/libexec/polkit-gnome-authentication-agent-1 \
+  /usr/lib/x86_64-linux-gnu/polkit-gnome/polkit-gnome-authentication-agent-1 \
+  /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 \
+  /usr/libexec/polkit-mate-authentication-agent-1 \
+  /usr/lib/mate-polkit/polkit-mate-authentication-agent-1 \
+  /usr/lib/polkit-kde-authentication-agent-1 \
+  /usr/libexec/kf6/polkit-kde-authentication-agent-1 \
+  /usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1; do
+  if [ -n "$agent" ] && [ -x "$agent" ]; then exec "$agent"; fi
+done
+agent=$(type -P lxqt-policykit-agent || true)
+[ -z "$agent" ] || exec "$agent"
+echo "lucent-polkit-agent: no agent installed" >&2
+# Nothing to retry: the service must not restart for ever.
+exit 0

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <g fill="none" stroke="#061226" stroke-width="6" stroke-opacity="0.35" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M37.9 24a13.9 13.9 0 1 1-4.1-9.9"/>
+    <path d="M35 6v9h-9"/>
+  </g>
+  <g fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M37.9 24a13.9 13.9 0 1 1-4.1-9.9"/>
+    <path d="M35 6v9h-9"/>
+  </g>
+</svg>

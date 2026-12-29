@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[main]
+font=Source Sans 3:size=13
+icon-theme=Lucent3D
+icons-enabled=yes
+terminal=@BINDIR@/lucent-config apps open terminal
+layer=overlay
+prompt="  "
+width=34
+lines=10
+horizontal-pad=20
+vertical-pad=16
+inner-pad=10
+[colors]
+background=e6f3fff2
+text=0a2a42ff
+match=007accff
+selection=00aaffcc
+selection-text=04192bff
+border=ffffff99
+[border]
+width=1
+radius=14

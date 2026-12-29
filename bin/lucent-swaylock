@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# swaylock with the colours of the current palette and mode.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+palette="" mode=""
+read -r palette 2>/dev/null <"$LUCENT_CONF_DIR/palette" || true
+read -r mode 2>/dev/null <"$LUCENT_CONF_DIR/mode" || true
+case $mode in day | light) mode=day ;; *) mode=night ;; esac
+conf="$LUCENT_SHARE_DIR/swaylock/$palette-$mode.conf"
+[ -f "$conf" ] || conf="$LUCENT_SHARE_DIR/swaylock/clear-sky-$mode.conf"
+# The wallpaper palette is not known when the configurations are built.
+colours=()
+if [ "$palette" = wallpaper ]; then
+  mapfile -t colours < <(jq -r --arg mode "$mode" 'select(.mode == $mode)
+    | "--ring-color=\(.primary)", "--ring-ver-color=\(.primary)", "--ring-clear-color=\(.primary)",
+      (.surface | "--inside-color=\(.)D9", "--inside-ver-color=\(.)F0", "--inside-clear-color=\(.)D9",
+        "--inside-wrong-color=\(.)F0", "--inside-caps-lock-color=\(.)D9")' \
+    "$LUCENT_CONF_DIR/dynamic-palette.json" 2>/dev/null | tr -d '#')
+fi
+exec swaylock -C "$conf" "${colours[@]}" "$@"

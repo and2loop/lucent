@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Print 1 when Caps Lock is on, 0 otherwise.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+for file in /sys/class/leds/*::capslock/brightness; do
+  if [ -r "$file" ] && [ "$(cat "$file")" != 0 ]; then
+    echo 1
+    exit 0
+  fi
+done
+echo 0

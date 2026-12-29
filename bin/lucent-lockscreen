@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Supervisor of the glass lock screen: if Quickshell dies with the session locked, swaylock takes over.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+state="${XDG_RUNTIME_DIR:?}/lucent-lockscreen"
+turn="${1:-}"
+current() { [ -z "$turn" ] || [ "$(cat "$state/turn" 2>/dev/null)" = "$turn" ]; }
+current || exit 1
+echo "$$" >"$state/supervisor"
+lucent-shell lockscreen &
+locker=$!
+trap 'kill -TERM "$locker" 2>/dev/null || true' TERM INT
+while [ ! -e "$state/ready" ] && kill -0 "$locker" 2>/dev/null; do
+  if ! current; then
+    kill -TERM "$locker" 2>/dev/null || true
+    break
+  fi
+  sleep 0.1
+done
+code=0
+wait "$locker" || code=$?
+[ -e "$state/unlocked" ] && exit 0
+if [ -e "$state/ready" ]; then
+  echo "lucent-lock: Quickshell exited ($code) with the session locked; handing over to swaylock" >&2
+  exec lucent-swaylock
+fi
+exit 1

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Network
+Comment=Hidden: the bar already shows network status
+Icon=network-workgroup
+Exec=nm-applet
+NoDisplay=true
+Terminal=false
+NotShowIn=KDE;GNOME;COSMIC;niri;

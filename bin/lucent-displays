@@ -1,0 +1,677 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Laptop and external displays: mirror, extend, one or the other, with a way back.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+NIRI=${LUCENT_NIRI:-niri}
+WLMIRROR=${LUCENT_WLMIRROR:-wl-mirror}
+UNIT_NAME=${LUCENT_SCREENS_UNIT:-lucent-displays}
+EXECUTION=${XDG_RUNTIME_DIR:?missing XDG_RUNTIME_DIR}
+STATE=$EXECUTION/$UNIT_NAME.json
+CONFIRMED=$EXECUTION/$UNIT_NAME.confirmed
+LATCH=$EXECUTION/$UNIT_NAME.lock
+REASON=$EXECUTION/$UNIT_NAME.reason
+CHOSEN=$EXECUTION/$UNIT_NAME.disturb
+HANDOVER=$EXECUTION/$UNIT_NAME.handover
+FOCUS=$EXECUTION/$UNIT_NAME.focusItem
+PREVIOUS=$EXECUTION/$UNIT_NAME.previous
+IDLE=${LUCENT_IDLE:-lucent-idle.service}
+CONF=$LUCENT_CONF_DIR
+REVERT_SECS=${LUCENT_SCREENS_SECONDS:-10}
+APP_MIRROR=at.yrlf.wl_mirror
+
+notifyUser() { notify-send -a Displays -i video-display -- "$@" || true; }
+
+notify_shell() { shell_ipc displays refresh || true; }
+
+fail() {
+  echo "lucent-displays: $1" >&2
+  notifyUser "$(tx "No se ha cambiado la pantalla" "The display wasn't changed")" "$1"
+  exit 1
+}
+
+query() {
+  local json
+  json=$(timeout 3 "$NIRI" msg --json outputs) || return 1
+  jq -ce --arg fixed "${LUCENT_PANEL_INTERNAL:-}" '
+    def is_internal: if $fixed != "" then .name == $fixed else (.name | test("^(eDP-|LVDS|DSI-)")) end;
+    def isClean: . != null and . != "" and . != "Unknown";
+    def mode_current:
+      if .current_mode != null then .modes[.current_mode]
+      else ((.modes | map(select(.is_preferred)) | .[0]) // .modes[0]) end;
+    def payload:
+      mode_current as $m
+      | ([.make, .model] | map(select(isClean)) | join(" ")) as $mark
+      | { label: .name,
+          displayName: (if $mark == "" then .name else $mark end),
+          id: (if ([.make, .model, .serial] | map(select(isClean)) | length) == 0 then .name
+               else ([.make, .model, .serial] | map(. // "") | join("|")) end),
+          isActive: (.current_mode != null),
+          boxWidth: ($m.width // 0), boxHeight: ($m.height // 0),
+          scale: (.logical.scale // 0), x: (.logical.x // 0), y: (.logical.y // 0),
+          logicalWidth: (.logical.width // 0), logicalHeight: (.logical.height // 0) };
+    [.[]] | { internal: ((map(select(is_internal) | payload) | .[0]) // null),
+              external: (map(select(is_internal | not) | payload) | sort_by(.label)) }
+  ' <<<"$json"
+}
+
+lid_closed() {
+  case "${LUCENT_LID:-}" in
+    isClosed) return 0 ;;
+    isOpen) return 1 ;;
+  esac
+  grep -qs closed /proc/acpi/button/lid/*/state
+}
+
+active_in() {
+  jq -e --arg n "$2" 'any(.internal, .external[]; . != null and .label == $n and .isActive)' <<<"$1" >/dev/null
+}
+
+hold_active() {
+  local d
+  for _ in $(seq 30); do
+    if d=$(query); then
+      if active_in "$d" "$1"; then
+        [ "$2" = true ] && return 0
+      else
+        [ "$2" = false ] && return 0
+      fi
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+outputName() { timeout 3 "$NIRI" msg output "$@" >/dev/null; }
+
+window_focused() {
+  timeout 3 "$NIRI" msg --json windows 2>/dev/null | jq -r --arg a "$APP_MIRROR" '
+    map(select(.app_id != $a))
+    | (map(select(.is_focused)) + (sort_by(.focus_timestamp.secs // 0, .focus_timestamp.nanos // 0) | reverse))
+    | .[0].id // empty'
+}
+
+side() {
+  local l=right
+  [ -r "$CONF/display-side" ] && read -r l <"$CONF/display-side"
+  case "$l" in
+    left | above) echo "$l" ;;
+    *) echo right ;;
+  esac
+}
+
+place() {
+  local d
+  d=$(query) || return 0
+  jq -r --arg side "$(side)" '
+    (.internal // empty) as $i | select($i.isActive)
+    | [.external[] | select(.isActive)] as $e | select(($e | length) > 0)
+    | ($e | map(.logicalWidth) | add) as $we
+    | ($e | map(.logicalHeight) | max) as $he
+    | (if $side == "left" then {x: $we, y: 0, ex: 0, ey: 0}
+       elif $side == "above" then
+         ([$we, $i.logicalWidth] | max) as $boxWidth
+         | {x: ((($boxWidth - $i.logicalWidth) / 2) | floor), y: $he, ex: ((($boxWidth - $we) / 2) | floor), ey: 0}
+       else {x: 0, y: 0, ex: $i.logicalWidth, ey: 0} end) as $p
+    | "\($i.label) \($p.x) \($p.y)",
+      (foreach $e[] as $s ({sig: $p.ex}; {sig: (.sig + $s.logicalWidth), en: .sig}; "\($s.label) \(.en) \($p.ey)"))
+  ' <<<"$d" | while read -r label x y; do
+    outputName "$label" position set "$x" "$y" || true
+  done
+}
+
+poweron_all() {
+  local d n
+  d=$(query) || return 1
+  for n in $(jq -r '(.internal.label // empty), .external[].label' <<<"$d"); do
+    outputName "$n" on || true
+  done
+}
+
+MIRRORS_PIDS=()
+write_state() {
+  local mode=$1 until=$2 internal=$3 tmp mirrors_json="[]"
+  shift 3
+  if [ "${#MIRRORS_PIDS[@]}" -gt 0 ]; then
+    mirrors_json=$(printf '%s\n' "${MIRRORS_PIDS[@]}" | jq -R 'tonumber' | jq -cs .)
+  fi
+  tmp=$(mktemp "$STATE.XXXXXX")
+  jq -cn --arg mode "$mode" --argjson until "$until" --arg internal "$internal" --argjson mirrors "$mirrors_json" \
+    '{mode: $mode, pendingUntil: $until, internal: $internal, external: $ARGS.positional, mirrors: $mirrors}' --args "$@" >"$tmp"
+  mv -f "$tmp" "$STATE"
+}
+
+watcher_active() { systemctl --user -q is-active "$UNIT_NAME.service" 2>/dev/null; }
+
+projecting() {
+  [ -r "$STATE" ] && jq -e '.mode == "mirror" or .mode == "external"' "$STATE" >/dev/null 2>&1
+}
+
+restart_idle() {
+  systemctl --user -q is-active graphical-session.target 2>/dev/null || return 0
+  systemctl --user --no-block try-restart "$IDLE" 2>/dev/null || true
+}
+
+cmd_in_use() {
+  local d
+  watcher_active && projecting || return 1
+  systemctl --user -q is-active lucent-shell.service 2>/dev/null || return 1
+  d=$(query) || return 1
+  jq -e 'any(.external[]; .isActive)' <<<"$d" >/dev/null
+}
+
+mode_current() {
+  local mode=""
+  if watcher_active && [ -r "$STATE" ]; then
+    mode=$(jq -r '.mode // empty' "$STATE" 2>/dev/null || true)
+  fi
+  [ -n "$mode" ] || mode=$(jq -r '
+    if (.external | length) == 0 then "laptop"
+    elif (.internal.isActive // false) then (if any(.external[]; .isActive) then "extend" else "laptop" end)
+    else "external" end' <<<"$1")
+  printf '%s\n' "$mode"
+}
+
+cmd_state() {
+  local d mode="" until=0 lid=false
+  if ! d=$(query); then
+    echo '{"available":false}'
+    return 0
+  fi
+  lid_closed && lid=true
+  mode=$(mode_current "$d")
+  if watcher_active && [ -r "$STATE" ]; then
+    until=$(jq -r '.pendingUntil // 0' "$STATE" 2>/dev/null || echo 0)
+  fi
+  jq -c --arg mode "$mode" --argjson until "${until:-0}" --argjson lid "$lid" --arg side "$(side)" '
+    . + {available: true, mode: $mode, pendingUntil: $until, lidClosed: $lid, side: $side}
+  ' <<<"$d"
+}
+
+check() {
+  local mode=$1 internal=$2 d n present=0 active=0
+  shift 2
+  d=$(query) || { echo niri; return; }
+  for n in "$@"; do
+    if jq -e --arg n "$n" 'any(.external[]; .label == $n)' <<<"$d" >/dev/null; then
+      present=$((present + 1))
+      active_in "$d" "$n" && active=$((active + 1))
+    fi
+  done
+  [ "$present" -gt 0 ] || { echo disconnected; return; }
+  case "$mode" in
+    external)
+      if active_in "$d" "$internal" || [ "$active" -eq 0 ]; then echo changed; fi
+      ;;
+    laptop)
+      if [ "$active" -gt 0 ]; then echo changed; fi
+      ;;
+    mirror)
+      if ! active_in "$d" "$internal"; then
+        echo lid
+      elif [ "$active" -eq 0 ]; then
+        echo changed
+      fi
+      ;;
+  esac
+}
+
+cmd_watcher() {
+  local mode=$1 d internal n p line rc reason="" until=0 nowTime wait rev1=0 rev2=0 waiting
+  local external=()
+  local -A mirrors=()
+  d=$(query) || exit 1
+  internal=$(jq -r '.internal.label // empty' <<<"$d")
+  mapfile -t external < <(jq -r '.external[].label' <<<"$d")
+  [ -n "$internal" ] && [ "${#external[@]}" -gt 0 ] || exit 1
+  write_state "$mode" 0 "$internal" "${external[@]}"
+
+  outputName "$internal" on
+  for n in "${external[@]}"; do outputName "$n" on; done
+  if ! lid_closed; then
+    hold_active "$internal" true || exit 1
+  fi
+  for n in "${external[@]}"; do
+    hold_active "$n" true || exit 1
+  done
+  place
+
+  case "$mode" in
+    laptop)
+      active_in "$(query)" "$internal" || exit 1
+      for n in "${external[@]}"; do outputName "$n" off; done
+      for n in "${external[@]}"; do hold_active "$n" false || exit 1; done
+      ;;
+    external)
+      until=$((EPOCHSECONDS + REVERT_SECS + 1))
+      window_focused >"$FOCUS" || true
+      outputName "$internal" off
+      hold_active "$internal" false || exit 1
+      write_state "$mode" "$until" "$internal" "${external[@]}"
+      ;;
+    mirror) ;;
+    *) exit 2 ;;
+  esac
+
+  exec 3< <(
+    { "$NIRI" msg --json event-stream 2>/dev/null || true; echo END_NIRI; } &
+    stdbuf -oL udevadm monitor --udev --subsystem-match=drm 2>/dev/null &
+    if [ "$mode" = mirror ]; then
+      for n in "${external[@]}"; do
+        {
+          "$WLMIRROR" --fullscreen-output "$n" "$internal" >&2 &
+          pid=$!
+          echo "MIRROR $n $pid"
+          wait "$pid" || true
+          echo "END_MIRROR $pid"
+        } &
+      done
+    fi
+    wait
+  )
+
+  if [ "$mode" = mirror ]; then
+    while [ "${#mirrors[@]}" -lt "${#external[@]}" ] && read -r -t 5 line <&3; do
+      case "$line" in
+        "MIRROR "*)
+          read -r _ n p <<<"$line"
+          mirrors[$p]=$n
+          ;;
+        END_MIRROR*) exit 1 ;;
+      esac
+    done
+    [ "${#mirrors[@]}" -eq "${#external[@]}" ] || exit 1
+    for _ in $(seq 30); do
+      n=$("$NIRI" msg --json windows 2>/dev/null |
+        jq --arg a "$APP_MIRROR" '[.[] | select(.app_id == $a)] | length' 2>/dev/null || echo 0)
+      [ "${n:-0}" -ge "${#external[@]}" ] && break
+      sleep 0.1
+    done
+    "$NIRI" msg action focus-monitor "$internal" >/dev/null 2>&1 || true
+    for p in "${!mirrors[@]}"; do
+      kill -0 "$p" 2>/dev/null || exit 1
+    done
+    MIRRORS_PIDS=("${!mirrors[@]}")
+    write_state "$mode" 0 "$internal" "${external[@]}"
+    notify_shell
+  fi
+
+  systemd-notify --ready 2>/dev/null || true
+
+  rev1=$((EPOCHSECONDS + 1))
+  while :; do
+    nowTime=$EPOCHSECONDS
+    if [ "$until" -gt 0 ]; then
+      if [ -e "$CONFIRMED" ]; then
+        until=0
+        write_state "$mode" 0 "$internal" "${external[@]}"
+        notify_shell
+      elif [ "$nowTime" -ge "$until" ]; then
+        reason=unconfirmed
+        break
+      fi
+    fi
+    wait=0
+    for waiting in "$until" "$rev1" "$rev2"; do
+      if [ "$waiting" -gt "$nowTime" ] && { [ "$wait" -eq 0 ] || [ $((waiting - nowTime)) -lt "$wait" ]; }; then
+        wait=$((waiting - nowTime))
+      fi
+    done
+    line="" rc=0
+    if [ "$wait" -gt 0 ]; then
+      read -r -t "$wait" line <&3 || rc=$?
+    else
+      read -r line <&3 || rc=$?
+    fi
+    if [ "$rc" -gt 128 ]; then
+      line=REVISAR
+    elif [ "$rc" -ne 0 ]; then
+      reason=niri
+      break
+    fi
+    case "$line" in
+      END_NIRI) reason=niri; break ;;
+      *WorkspacesChanged* | *ConfigLoaded* | UDEV* | END_MIRROR*)
+        rev1=$((EPOCHSECONDS + 1))
+        rev2=$((EPOCHSECONDS + 3))
+        ;;
+      REVISAR) ;;
+      *) continue ;;
+    esac
+    reason=$(check "$mode" "$internal" "${external[@]}")
+    [ -z "$reason" ] || break
+    if [ "$mode" = mirror ] && d=$(query); then
+      local swap_mirrors=0
+      for p in "${!mirrors[@]}"; do
+        if ! jq -e --arg n "${mirrors[$p]}" 'any(.external[]; .label == $n)' <<<"$d" >/dev/null; then
+          kill "$p" 2>/dev/null || true
+          unset "mirrors[$p]"
+          swap_mirrors=1
+        fi
+      done
+      if [ "$swap_mirrors" = 1 ]; then
+        MIRRORS_PIDS=("${!mirrors[@]}")
+        write_state "$mode" 0 "$internal" "${external[@]}"
+        notify_shell
+      fi
+    fi
+    case "$line" in
+      END_MIRROR*) [ -z "${mirrors[${line#END_MIRROR }]:-}" ] || { reason=mirror; break; } ;;
+    esac
+  done
+
+  for p in "${!mirrors[@]}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  printf '%s\n' "$reason" >"$REASON"
+}
+
+poweron_internal() {
+  local d
+  outputName "$1" on || return 1
+  lid_closed && return 0
+  sleep 0.3
+  d=$(query) && active_in "$d" "$1"
+}
+
+finish_revert() {
+  local reason=$1 internal=$2 n focusItem=""
+  shift 2
+  for n in "$@"; do outputName "$n" on || true; done
+  poweron_all || true
+  place || true
+  notify_shell
+  if [ "$reason" = unconfirmed ]; then
+    { [ -r "$FOCUS" ] && read -r focusItem <"$FOCUS"; } || true
+    timeout 3 "$NIRI" msg action focus-monitor "$internal" >/dev/null 2>&1 || true
+    [ -z "$focusItem" ] || timeout 3 "$NIRI" msg action focus-window --id "$focusItem" >/dev/null 2>&1 || true
+  fi
+  rm -f "$FOCUS"
+  case "$reason" in
+    disconnected) notifyUser "$(tx "Pantalla externa desconectada" "External display disconnected")" ;;
+    unconfirmed) notifyUser "$(tx "Pantalla del portátil encendida de nuevo" "Laptop screen is back on")" ;;
+    lid) notifyUser "$(tx "Se ha dejado de duplicar" "Mirroring stopped")" "$(tx "La tapa está cerrada" "The lid is closed")" ;;
+    mirror) notifyUser "$(tx "Se ha dejado de duplicar" "Mirroring stopped")" ;;
+  esac
+}
+
+cmd_rescue() {
+  local reason=$1 internal=$2 wait=1
+  shift 2
+  until poweron_internal "$internal"; do
+    sleep "$wait"
+    wait=$((wait < 16 ? wait * 2 : 30))
+  done
+  finish_revert "$reason" "$internal" "$@"
+}
+
+cmd_clean() {
+  local internal="" external=() reason="" was_extended=true previous="" self args=()
+  if [ -r "$STATE" ] && ! projecting; then was_extended=false; fi
+  if [ -r "$STATE" ]; then
+    internal=$(jq -r '.internal // empty' "$STATE" 2>/dev/null || true)
+    mapfile -t external < <(jq -r '.external[]?' "$STATE" 2>/dev/null || true)
+  fi
+  internal=${internal:-${LUCENT_PANEL_INTERNAL:-eDP-1}}
+  [ -r "$REASON" ] && read -r reason <"$REASON"
+  rm -f "$CONFIRMED" "$REASON"
+  case "$reason" in disconnected | niri | changed | lid | mirror) rm -f "$PREVIOUS" ;; esac
+  { [ -r "$PREVIOUS" ] && read -r previous <"$PREVIOUS"; } || true
+  if [ -e "$HANDOVER" ]; then
+    rm -f "$HANDOVER"
+  else
+    rm -f "$STATE"
+    { [ "$reason" = unconfirmed ] && [ "$previous" = mirror ]; } || rm -f "$CHOSEN"
+    [ "$was_extended" = false ] || restart_idle
+  fi
+  if poweron_internal "$internal"; then
+    finish_revert "$reason" "$internal" "${external[@]}"
+    [ "$reason" != unconfirmed ] || schedule_return
+  else
+    rm -f "$PREVIOUS" "$CHOSEN"
+    self=$(readlink -f -- "$0")
+    environment
+    systemd-run --user --quiet --collect --no-block --unit="$UNIT_NAME-rescue" \
+      --description="Displays: turn the laptop screen back on" \
+      --property=PartOf=graphical-session.target \
+      "${args[@]}" -- "$self" rescue "$reason" "$internal" "${external[@]}" || true
+    notify_shell
+  fi
+}
+
+schedule_return() {
+  local self args=()
+  [ -r "$PREVIOUS" ] || return 0
+  self=$(readlink -f -- "$0")
+  environment
+  systemd-run --user --quiet --collect --no-block --unit="$UNIT_NAME-return" \
+    --description="Displays: return to the previous mode" \
+    --property=PartOf=graphical-session.target \
+    "${args[@]}" -- "$self" return 9>&- || true
+}
+
+stop_watcher() {
+  systemctl --user stop "$UNIT_NAME.service" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "$UNIT_NAME.service" >/dev/null 2>&1 || true
+}
+
+environment() {
+  local v
+  args=()
+  for v in NIRI_SOCKET WAYLAND_DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS LUCENT_NIRI LUCENT_WLMIRROR \
+    LUCENT_PANEL_INTERNAL LUCENT_LID LUCENT_SCREENS_SECONDS LUCENT_SCREENS_UNIT LUCENT_DIR \
+    LUCENT_QS_PID LUCENT_IDLE; do
+    [ -z "${!v:-}" ] || args+=(--setenv="$v=${!v}")
+  done
+}
+
+launch_watcher() {
+  local mode=$1 self args=()
+  self=$(readlink -f -- "$0")
+  rm -f "$CONFIRMED" "$REASON" "$FOCUS"
+  environment
+  systemd-run --user --quiet --collect --unit="$UNIT_NAME" \
+    --description="Displays: watcher (restores the laptop screen on exit)" \
+    --property=Type=notify --property=NotifyAccess=all --property=TimeoutStartSec=20 \
+    --property=TimeoutStopSec=20 --property=PartOf=graphical-session.target \
+    --property="ExecStopPost=\"$self\" cleanup" \
+    "${args[@]}" -- "$self" watch "$mode"
+}
+
+with_latch() {
+  exec 9>"$LATCH"
+  flock -w 15 9 || fail "$(tx "Ya hay otro cambio de pantalla en marcha." "Another display change is already in progress.")"
+}
+
+put_watcher() {
+  launch_watcher "$1" 9>&- && return 0
+  stop_watcher
+  poweron_all || true
+  rm -f "$STATE" "$CHOSEN" "$PREVIOUS"
+  restart_idle
+  notify_shell
+  case "$1" in
+    mirror) fail "$(tx "No se pudo duplicar. El escritorio queda extendido." "Couldn't mirror. The desktop stays extended.")" ;;
+    *) fail "$(tx "La pantalla no respondió. Se ha dejado todo encendido." "The display didn't respond. Everything was left on.")" ;;
+  esac
+}
+
+cmd_mode() {
+  local mode=$1 d previous self args=()
+  case "$mode" in
+    laptop | mirror | extend | external) ;;
+    *) echo "usage: lucent-displays mode laptop|mirror|extend|external" >&2; exit 2 ;;
+  esac
+  with_latch
+  d=$(query) || fail "$(tx "Vuelve a intentarlo" "Try again")"
+  jq -e '(.external | length) > 0' <<<"$d" >/dev/null || fail "$(tx "No hay ninguna pantalla externa conectada." "No external display is connected.")"
+  jq -e '.internal != null' <<<"$d" >/dev/null || fail "$(tx "No se encuentra la pantalla del portátil." "The laptop screen can't be found.")"
+  if lid_closed && { [ "$mode" = laptop ] || [ "$mode" = mirror ]; }; then
+    fail "$(tx "La tapa está cerrada" "The lid is closed")"
+  fi
+  systemctl --user stop "$UNIT_NAME-rescue.service" "$UNIT_NAME-return.service" >/dev/null 2>&1 || true
+  rm -f "$HANDOVER"
+  if [ "$mode" = external ]; then
+    previous=$(mode_current "$d")
+    [ "$previous" = external ] || printf '%s\n' "$previous" >"$PREVIOUS"
+  else
+    rm -f "$PREVIOUS"
+  fi
+  if { [ "$mode" = mirror ] || [ "$mode" = external ]; } && watcher_active && projecting; then
+    self=$(readlink -f -- "$0")
+    environment
+    systemd-run --user --quiet --collect --no-block --unit="$UNIT_NAME-guard-$$" \
+      --description="Displays: check the mode change finished" \
+      "${args[@]}" -- "$self" sanitize 9>&- || true
+    : >"$HANDOVER"
+  fi
+  stop_watcher
+  rm -f "$HANDOVER"
+  [ "$mode" = mirror ] || [ "$mode" = external ] || rm -f "$CHOSEN"
+  if [ "$mode" = extend ]; then
+    poweron_all || fail "$(tx "Vuelve a intentarlo" "Try again")"
+    place
+  else
+    put_watcher "$mode"
+  fi
+  notify_shell
+}
+
+cmd_return() {
+  local previous="" d internal
+  with_latch
+  { [ -r "$PREVIOUS" ] && read -r previous <"$PREVIOUS"; } || true
+  rm -f "$PREVIOUS"
+  if { [ "$previous" = laptop ] || [ "$previous" = mirror ]; } && ! lid_closed && d=$(query) &&
+    internal=$(jq -r '.internal.label // empty' <<<"$d") && active_in "$d" "$internal" &&
+    jq -e '(.external | length) > 0' <<<"$d" >/dev/null; then
+    stop_watcher
+    put_watcher "$previous"
+  else
+    watcher_active || rm -f "$CHOSEN"
+  fi
+  notify_shell
+}
+
+cmd_sanitize() {
+  exec 9>"$LATCH"
+  flock -w 120 9 || exit 0
+  case "$(systemctl --user show -p ActiveState --value "$UNIT_NAME.service" 2>/dev/null || true)" in
+    active | activating | reloading | deactivating) exit 0 ;;
+  esac
+  rm -f "$HANDOVER"
+  [ -e "$STATE" ] || exit 0
+  rm -f "$STATE" "$CHOSEN" "$PREVIOUS"
+  restart_idle
+  notify_shell
+}
+
+cmd_confirm() {
+  local tmp
+  watcher_active && [ -r "$STATE" ] || exit 1
+  : >"$CONFIRMED"
+  rm -f "$PREVIOUS"
+  tmp=$(mktemp "$STATE.XXXXXX")
+  jq -c '.pendingUntil = 0' "$STATE" >"$tmp" && mv -f "$tmp" "$STATE"
+  notify_shell
+}
+
+cmd_revert() {
+  local no_confirm=false
+  with_latch
+  rm -f "$HANDOVER"
+  if [ ! -e "$CONFIRMED" ] && jq -e '.mode == "external" and .pendingUntil > 0' "$STATE" >/dev/null 2>&1; then
+    no_confirm=true
+  fi
+  stop_watcher
+  if [ "$no_confirm" = true ]; then
+    schedule_return
+  fi
+  notify_shell
+}
+
+cmd_restore_all() {
+  rm -f "$PREVIOUS"
+  systemctl --user stop "$UNIT_NAME-return.service" >/dev/null 2>&1 || true
+  rm -f "$HANDOVER"
+  stop_watcher
+  rm -f "$CHOSEN"
+  poweron_all || true
+  place || true
+  "$NIRI" msg action power-on-monitors >/dev/null 2>&1 || true
+  notify_shell
+}
+
+cmd_position() {
+  case "${1:-}" in
+    left | right | above) ;;
+    *) echo "usage: lucent-displays pos left|right|above" >&2; exit 2 ;;
+  esac
+  mkdir -p "$CONF"
+  printf '%s\n' "$1" >"$CONF/display-side"
+  with_latch
+  place
+  notify_shell
+}
+
+cmd_scale() {
+  local val=${1:-} d n
+  [[ "$val" =~ ^(auto|1|1\.25|1\.5|2)$ ]] || { echo "usage: lucent-displays scale auto|1|1.25|1.5|2" >&2; exit 2; }
+  with_latch
+  d=$(query) || fail "$(tx "Vuelve a intentarlo" "Try again")"
+  for n in $(jq -r '.external[] | select(.isActive) | .label' <<<"$d"); do
+    outputName "$n" scale "$val" || true
+  done
+  place
+  notify_shell
+}
+
+cmd_offer() {
+  local d payload id displayName reply
+  d=$(query) || exit 0
+  payload=$(jq -r --arg n "${1:-}" '.external[] | select(.label == $n) | "\(.id)\t\(.displayName)"' <<<"$d")
+  [ -n "$payload" ] || exit 0
+  IFS=$'\t' read -r id displayName <<<"$payload"
+  mkdir -p "$CONF"
+  exec 8>"$LATCH.views"
+  flock 8
+  if grep -qxF -- "$id" "$CONF/display-views" 2>/dev/null; then
+    exit 0
+  fi
+  printf '%s\n' "$id" >>"$CONF/display-views"
+  exec 8>&-
+  reply=$(timeout 120 notify-send -a Displays -i video-display -A "choose=$(tx "Elegir qué mostrar" "Choose what to show")" \
+    -- "$(tx "Pantalla conectada: $displayName" "Display connected: $displayName")" 2>/dev/null || true)
+  [ "$reply" != choose ] || shell_ipc displays open || true
+}
+
+cmd_menu() {
+  shell_ipc displays toggle ||
+    notifyUser "$(tx "El menú de pantallas no responde" "The display menu isn't responding")" "$(tx "Meta+Shift+P vuelve a encender todas las pantallas." "Meta+Shift+P turns all displays back on.")"
+}
+
+case "${1:-}" in
+  menu) cmd_menu ;;
+  status) cmd_state ;;
+  in-use) cmd_in_use ;;
+  mode) cmd_mode "${2:-}" ;;
+  confirm) cmd_confirm ;;
+  revert) cmd_revert ;;
+  restore-all) cmd_restore_all ;;
+  pos) cmd_position "${2:-}" ;;
+  scale) cmd_scale "${2:-}" ;;
+  offer) cmd_offer "${2:-}" ;;
+  watch) cmd_watcher "${2:-}" ;;
+  cleanup) cmd_clean ;;
+  return) cmd_return ;;
+  sanitize) cmd_sanitize ;;
+  rescue) shift; cmd_rescue "$@" ;;
+  *)
+    echo "usage: lucent-displays menu|status|in-use|mode MODE|confirm|revert|restore-all|pos SIDE|scale N|offer OUTPUT" >&2
+    exit 2
+    ;;
+esac

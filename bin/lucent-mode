@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Day and night: wallpaper, GTK theme, window borders, animations and the transition between them.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+dir=$LUCENT_CONF_DIR
+WALLPAPERS="$LUCENT_SHARE_DIR/wallpapers"
+WALLPAPER_DAY=${LUCENT_WALLPAPER_DAY:-$WALLPAPERS/day.jpg}
+WALLPAPER_NIGHT=${LUCENT_WALLPAPER_NIGHT:-$WALLPAPERS/valencia-night.jpg}
+BORDERS="$LUCENT_SHARE_DIR/borders"
+ANIMATIONS="$LUCENT_SHARE_DIR/niri/animations"
+# What the wallpaper palette generates. All of it can be made again.
+GENERATED="${XDG_CACHE_HOME:-$HOME/.cache}/lucent/palette"
+KVANTUM="${XDG_DATA_HOME:-$HOME/.local/share}/lucent/kvantum"
+FADE_LAG_MS=350
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$dir"
+
+noticeMsg() { echo "lucent-mode: $*" >&2; }
+
+nowTime() {
+  if [ -n "${LUCENT_NOW:-}" ]; then date -d "$LUCENT_NOW" "$@"; else date "$@"; fi
+}
+
+hour=$(nowTime +%-H)
+today=$(nowTime +%F)
+if [ "$hour" -ge 8 ] && [ "$hour" -lt 20 ]; then
+  auto=day; strip="$today:day"
+elif [ "$hour" -ge 20 ]; then
+  auto=night; strip="$today:night"
+else
+  auto=night; strip="$(date -d "@$(( $(date -d "$today 12:00" +%s) - 86400 ))" +%F):night"
+fi
+
+normalize() {
+  case "$1" in
+    day|light) echo day ;;
+    night|dark) echo night ;;
+    *) echo "" ;;
+  esac
+}
+
+read_current() { normalize "$(cat "$dir/mode" 2>/dev/null || true)"; }
+
+# A manual choice is stored with the period it was made in and expires with it.
+read_override() {
+  local f m
+  [ -f "$dir/override" ] || return 0
+  read -r f m < "$dir/override" || true
+  m=$(normalize "${m:-}")
+  if [ "$f" = "$strip" ] && [ -n "$m" ]; then
+    echo "$m"
+  else
+    rm -f "$dir/override"
+  fi
+}
+
+# Only swaybg instances of this Wayland display. Its name alone is not enough: a
+# nested or second session can use the same one under another runtime directory.
+swaybg_of_this_screen() {
+  local p environment
+  for p in $(pgrep -x '\.?swaybg(-wrapped)?' || true); do
+    environment=$({ tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null) || continue
+    if grep -qxF "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" <<<"$environment" &&
+      grep -qxF "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}" <<<"$environment"; then
+      echo "$p"
+    fi
+  done
+}
+
+# wallpaper-day and wallpaper-night hold "builtin:<name>" or a file path; empty
+# or unreadable falls back to the default picture of that mode.
+wallpaper_for() {
+  local val fallback
+  if [ "$1" = night ]; then fallback="$WALLPAPER_NIGHT"; else fallback="$WALLPAPER_DAY"; fi
+  val=$(head -n 1 "$dir/wallpaper-$1" 2>/dev/null || true)
+  case "$val" in
+    builtin:day) echo "$WALLPAPERS/day.jpg" ;;
+    builtin:night) echo "$WALLPAPERS/night.jpg" ;;
+    builtin:valencia-day) echo "$WALLPAPERS/valencia-day.jpg" ;;
+    builtin:valencia-night) echo "$WALLPAPERS/valencia-night.jpg" ;;
+    /*) if [ -f "$val" ] && [ -r "$val" ]; then echo "$val"; else echo "$fallback"; fi ;;
+    *) echo "$fallback" ;;
+  esac
+}
+
+change_wallpaper() {
+  local mode="$1" img old record previous unit kindName val
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    noticeMsg "no WAYLAND_DISPLAY: wallpaper left unchanged"
+    return 0
+  fi
+  img=$(wallpaper_for "$mode")
+  record="${XDG_RUNTIME_DIR:-/tmp}/lucent-wallpaper-$(printf %s "$WAYLAND_DISPLAY" | tr -c 'A-Za-z0-9.-' _)"
+  old=$(swaybg_of_this_screen)
+  previous=$(cat "$record" 2>/dev/null || true)
+  unit="lucent-wallpaper-$(date +%s%N)"
+  if [ -n "${INVOCATION_ID:-}" ] && systemd-run --user --quiet --collect --slice=app.slice \
+      --unit="$unit" -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+      "$(command -v swaybg)" -m fill -i "$img" 2>/dev/null; then
+    echo "unit $unit" > "$record"
+  else
+    nohup swaybg -m fill -i "$img" >/dev/null 2>&1 9>&- &
+    echo "pid $!" > "$record"
+  fi
+  if [ -n "$old" ] || [ -n "$previous" ]; then
+    sleep 0.7
+    # shellcheck disable=SC2086
+    [ -z "$old" ] || kill $old 2>/dev/null || true
+    read -r kindName val <<< "${previous:-x x}"
+    case "$kindName" in
+      unit) systemctl --user stop "$val" 2>/dev/null || true ;;
+      pid) if grep -qxE '\.?swaybg(-wrapped)?' "/proc/$val/comm" 2>/dev/null; then kill "$val" 2>/dev/null || true; fi ;;
+    esac
+  fi
+}
+
+adjust_ini() {
+  local f="$1" k="$2" v="$3"
+  if [ -L "$f" ]; then
+    noticeMsg "$f is a symlink (Home Manager): left alone"
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  [ -e "$f" ] || printf '[Settings]\n' > "$f"
+  if grep -q "^$k=" "$f"; then
+    sed -i "s|^$k=.*|$k=$v|" "$f"
+  elif grep -q '^\[Settings\]' "$f"; then
+    sed -i "/^\[Settings\]/a $k=$v" "$f"
+  else
+    printf '[Settings]\n%s=%s\n' "$k" "$v" >> "$f"
+  fi
+}
+
+write_block_css() {
+  local f="$1" block="$2" dir_f tmp remainder
+  if [ -L "$f" ]; then
+    noticeMsg "$f is a symlink (Home Manager): left alone"
+    return 0
+  fi
+  dir_f=$(dirname "$f")
+  mkdir -p "$dir_f"
+  tmp=$(mktemp "$dir_f/.gtk.css.XXXXXX")
+  remainder=""
+  if [ -f "$f" ]; then
+    remainder=$(sed '/^\/\* lucent-mode: start \*\/$/,/^\/\* lucent-mode: end \*\/$/d' "$f")
+  fi
+  if printf '%s' "$remainder" | grep -q '[^[:space:]]'; then
+    printf '%s\n\n%s\n' "$remainder" "$block" > "$tmp"
+  else
+    printf '%s\n' "$block" > "$tmp"
+  fi
+  mv -f "$tmp" "$f"
+}
+
+chosen_palette() { tr -cd 'a-z-' 2>/dev/null < "$dir/palette" || true; }
+
+# The palette of the wallpaper of that mode, made again only when the picture or
+# Lucent itself has changed.
+wallpaper_palette() {
+  local mode="$1" base="$GENERATED/wallpaper-$1" image key
+  image=$(wallpaper_for "$mode")
+  key=$(printf '%s\n' "$LUCENT_SHARE_DIR" "$image" "$(stat -Lc '%s %Y' -- "$image" 2>/dev/null)" | sha256sum)
+  if [ -s "$base.json" ] && [ -d "$KVANTUM/LucentAB-wallpaper-$mode" ] &&
+    [ "$(cat "$base.key" 2>/dev/null || true)" = "$key" ]; then return 0; fi
+  mkdir -p "$GENERATED" || return 1
+  rm -f -- "${base:?}.key"
+  "$LUCENT_SHARE_DIR/palette/extract_palette.py" "$image" "$mode" --json >"$base.new" || { rm -f -- "$base.new"; return 1; }
+  mv -f -- "$base.new" "$base.json" &&
+    "$LUCENT_SHARE_DIR/palette/desktop_accents.py" "$GENERATED" --palette-json "$base.json" || return 1
+  "$LUCENT_SHARE_DIR/kvantum/generate_kvantum.py" "$KVANTUM" --dynamic-only --palette-json "$base.json" ||
+    noticeMsg "could not write the Kvantum themes"
+  echo "$key" >"$base.key"
+}
+
+# choose_palette MODE: sets `palette` and `accents`, where its border and GTK
+# files are. The shell reads the wallpaper colours from dynamic-palette.json.
+palette=clear-sky accents=$BORDERS
+choose_palette() {
+  palette=$(chosen_palette)
+  accents=$BORDERS
+  if [ "$palette" = wallpaper ]; then
+    if wallpaper_palette "$1"; then
+      accents=$GENERATED
+      place "$GENERATED/wallpaper-$1.json" dynamic-palette.json
+      return 0
+    fi
+    noticeMsg "no palette from this wallpaper: using clear-sky"
+    rm -f -- "${dir:?}/dynamic-palette.json"
+  fi
+  [ -n "$palette" ] && [ -f "$BORDERS/$palette-$1.kdl" ] || palette=clear-sky
+}
+
+apply_css_gtk() {
+  local base="$accents/$palette-$1"
+  write_block_css "$cfg/gtk-3.0/gtk.css" "$(cat "$base.gtk3.css")"
+  write_block_css "$cfg/gtk-4.0/gtk.css" "$(cat "$base.gtk4.css")"
+}
+
+theme_installed() {
+  local base
+  local -a bases
+  IFS=: read -ra bases <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for base in "${bases[@]}"; do if [ -d "$base/icons/$1" ]; then return 0; fi; done
+  [ -d "$HOME/.icons/$1" ]
+}
+
+# The other desktops read these same settings. Usually lucent-appearance.service
+# has already saved them; bin/lucent-session-restore puts them back.
+keep_former_look() {
+  [ -s "${XDG_STATE_HOME:-$HOME/.local/state}/lucent/appearance" ] || lucent-session-restore save ||
+    noticeMsg "could not save the current look"
+}
+
+apply_gtk() {
+  local mode="$1" schemeName themeName iconSet dark d
+  keep_former_look
+  if [ "$mode" = night ]; then
+    schemeName=prefer-dark; themeName=Adwaita-dark; iconSet=Lucent3D-dark; dark=true
+  else
+    schemeName=prefer-light; themeName=Adwaita; iconSet=Lucent3D; dark=false
+  fi
+  d=/org/gnome/desktop/interface
+  if ! { timeout 5 dconf write "$d/color-scheme" "'$schemeName'" &&
+         timeout 5 dconf write "$d/gtk-theme" "'$themeName'" &&
+         timeout 5 dconf write "$d/icon-theme" "'$iconSet'" &&
+         { ! theme_installed Bibata-Modern-Ice ||
+           { timeout 5 dconf write "$d/cursor-theme" "'Bibata-Modern-Ice'" &&
+             timeout 5 dconf write "$d/cursor-size" "24"; }; } &&
+         timeout 5 dconf write "$d/font-name" "'Source Sans 3 10'"; }; then
+    noticeMsg "dconf is not responding (no session bus?): GTK and portal unchanged"
+  fi
+  for f in "$cfg/gtk-3.0/settings.ini" "$cfg/gtk-4.0/settings.ini"; do
+    adjust_ini "$f" gtk-application-prefer-dark-theme "$dark"
+    adjust_ini "$f" gtk-icon-theme-name "$iconSet"
+  done
+  apply_css_gtk "$mode"
+}
+
+# A copy, never a link: nothing under $dir may point into the store.
+place() {
+  local source="$1" label="$2"
+  if [ ! -L "$dir/$label" ] && cmp -s -- "$source" "$dir/$label"; then return 0; fi
+  if ! { install -m 644 -- "$source" "$dir/.$label" && mv -fT -- "$dir/.$label" "$dir/$label"; }; then
+    noticeMsg "could not switch $label"
+  fi
+}
+
+put_border() {
+  place "$accents/$palette-$1.kdl" border.kdl
+}
+
+# The wlogout menu, for when the shell is not running. Its icons sit next to the
+# style sheet, which names them by a relative path.
+put_menu() {
+  local out="$dir/wlogout" icon
+  local -a colours=(--palette "$palette" --mode "$1")
+  if [ "$palette" = wallpaper ]; then colours=(--palette-json "$dir/dynamic-palette.json"); fi
+  mkdir -p "$out/icons" || return 0
+  for icon in "$LUCENT_SHARE_DIR"/wlogout/icons/*.svg; do
+    cmp -s -- "$icon" "$out/icons/${icon##*/}" || install -m 644 -- "$icon" "$out/icons/" || return 0
+  done
+  "$LUCENT_SHARE_DIR/wlogout/generate_wlogout.py" "$out" "${colours[@]}" --icons-dir icons \
+    --lang "$(interface_language)" || noticeMsg "could not write the session menu"
+}
+
+placed() {
+  local v
+  [ -e "$dir/$1" ] || return 1
+  v=$(tr -d '[:space:]' < "$dir/$1" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  case "$v" in ""|1|true|on|yes) return 0 ;; *) return 1 ;; esac
+}
+
+# Niri includes animations.kdl; replacing the file changes them live.
+put_animations() {
+  local target=subtle
+  if placed reduce-motion; then
+    if placed no-shaders; then target=none; else target=still; fi
+  elif placed no-shaders || placed no-window-animations; then
+    target=stock
+  fi
+  place "$ANIMATIONS/$target.kdl" animations.kdl
+}
+
+
+just_entered() {
+  [ -e "${NIRI_SOCKET:-}" ] && [ $(( $(date +%s) - $(stat -c %Y "$NIRI_SOCKET") )) -lt 10 ]
+}
+
+# No full-screen effects while the screen is being cast.
+screen_shared() {
+  local casts
+  [ -n "${NIRI_SOCKET:-}" ] && casts=$(niri msg -j casts 2>/dev/null) &&
+    printf '%s' "$casts" | jq -e 'any(.[]; .kind != "WlrScreencopy")' >/dev/null 2>&1
+}
+
+sheetLayer=""
+effects_ipc() { timeout 1 quickshell ipc --path "$LUCENT_SHARE_DIR/effects" call effect "$@" 2>/dev/null; }
+
+# The effects process holds a Qt runtime of its own, so it only lives while it is
+# needed: started here, it quits by itself after a minute without work.
+start_effects() {
+  effects_ipc ping >/dev/null && return 0
+  systemctl --user start lucent-effects.service 2>/dev/null ||
+    setsid lucent-effects >/dev/null 2>&1 8>&- 9>&- &
+  for _ in $(seq 60); do
+    if effects_ipc ping >/dev/null; then return 0; fi
+    sleep 0.025
+  done
+  return 1
+}
+
+cancel_effect() {
+  effects_ipc cancel "$1" >/dev/null || true
+  rm -f "$1"
+}
+effect() {
+  local kindName="$1" items="${XDG_RUNTIME_DIR:-/tmp}/lucent-effect-isReady.$$" outputName="" reduced=false hard=1.0
+  if session_locked || screen_shared; then return 1; fi
+  if placed reduce-motion; then
+    [ "$kindName" = ripple ] && return 1
+    reduced=true
+    hard=0.45
+  elif placed no-shaders; then
+    return 1
+  fi
+  [ -n "${WAYLAND_DISPLAY:-}" ] || return 1
+  if [ "$kindName" = ripple ]; then
+    outputName=$(niri msg focused-output 2>/dev/null | sed -n '1s/^Output .*(\(.*\))$/\1/p' || true)
+    hard=1.2
+  elif [ "$kindName" = horizon ] && [ "$reduced" = false ]; then
+    hard=1.95
+  fi
+  rm -f "$items"
+  exec 8>"$SCREEN_LOCK"
+  if ! flock -n -x 8; then
+    exec 8>&-
+    return 1
+  fi
+  local -a order=()
+  case "$kindName" in
+    wave) order=(wave "${2:-0}" "${3:-0}" "$items" "$reduced") ;;
+    ripple) order=(ripple "${2:-0}" "${3:-0}" "$outputName" "$items") ;;
+    horizon) order=(horizon "$(wallpaper_for day)" "$(wallpaper_for night)" "$2" "$items" "$reduced") ;;
+  esac
+  if ! start_effects || [ "$(effects_ipc "${order[@]}" || true)" != true ]; then
+    cancel_effect "$items"
+    exec 8>&-
+    return 1
+  fi
+  for _ in $(seq 70); do
+    if [ -s "$items" ]; then
+      rm -f "$items"
+      sleep "$hard" >/dev/null 2>&1 9>&- &
+      sheetLayer=$!
+      exec 8>&-
+      return 0
+    fi
+    sleep 0.015
+  done
+  cancel_effect "$items"
+  exec 8>&-
+  return 1
+}
+
+defer=""
+# Transition between day and night: a sunrise or sunset at the automatic
+# boundary, a wave otherwise, and Niri's screen transition as fallback.
+dissolve() {
+  [ -z "${LUCENT_ONLY_STATE:-}" ] && [ -n "${NIRI_SOCKET:-}" ] || return 0
+  ! just_entered || return 0
+  ! session_locked || return 0
+  flock -n -x "$SCREEN_LOCK" true || return 0
+  if [ "$restart_backdrop" = yes ]; then
+    if effect horizon "$([ "$1" = day ] && echo true || echo false)"; then defer=horizon; fi
+    return 0
+  fi
+  # shellcheck disable=SC2086
+  if effect wave ${LUCENT_ORIGIN:-}; then
+    return 0
+  fi
+  exec 8>"$SCREEN_LOCK"
+  if flock -w 1 -x 8 && ! session_locked &&
+    niri msg action do-screen-transition --delay-ms "$FADE_LAG_MS" >/dev/null 2>&1; then
+    sleep 0.9 >/dev/null 2>&1 9>&- &
+    sheetLayer=$!
+  fi
+  exec 8>&-
+}
+
+apply() {
+  local mode="$1" force="$2" before
+  before=$(read_current)
+  choose_palette "$mode"
+  put_animations
+  if [ "$mode" = "$before" ] && [ "$force" != yes ]; then
+    put_border "$mode"
+    # The palette may have changed: GTK and the session menu follow it too.
+    [ -n "${LUCENT_ONLY_STATE:-}" ] || apply_css_gtk "$mode"
+    put_menu "$mode"
+    return 1
+  fi
+  [ "$force" = yes ] || [ -z "$before" ] || dissolve "$mode"
+  put_border "$mode"
+  echo "$mode" > "$dir/mode"
+  if [ -z "${LUCENT_ONLY_STATE:-}" ]; then
+    change_wallpaper "$mode" &
+    local wallpaper=$!
+    if [ "$defer" = horizon ] && [ -n "$sheetLayer" ]; then
+      wait "$sheetLayer" || true
+      sheetLayer=""
+    fi
+    apply_gtk "$mode"
+    wait "$wallpaper" || true
+  fi
+  put_menu "$mode"
+  return 0
+}
+
+exec 9>"$dir/.lockscreen"
+flock -w 20 9 || noticeMsg "another mode change is still running; continuing anyway"
+
+actionName="${1:-toggle}"
+restart_backdrop=no
+case "$actionName" in
+  resync|apply)
+    manual=$(read_override)
+    if [ "$actionName" = resync ] && [ -z "$manual" ] && { [ "$hour" -eq 8 ] || [ "$hour" -eq 20 ]; } &&
+      [ "$(nowTime +%-M)" -lt 2 ]; then
+      restart_backdrop=yes
+    fi
+    goal="${manual:-$auto}"
+    if [ "$actionName" = apply ]; then apply "$goal" yes || true; else apply "$goal" no || true; fi
+    ;;
+  toggle|day|night)
+    if [ "$actionName" = toggle ]; then
+      current=$(read_current)
+      [ -n "$current" ] || current=$(read_override)
+      [ -n "$current" ] || current="$auto"
+      if [ "$current" = day ]; then goal=night; else goal=day; fi
+    else
+      goal="$actionName"
+    fi
+    if [ "$actionName" = toggle ] && [ "$goal" = "$auto" ]; then
+      rm -f "$dir/override"
+    else
+      echo "$strip $goal" > "$dir/override"
+    fi
+    apply "$goal" no || true
+    ;;
+  auto)
+    rm -f "$dir/override"
+    apply "$auto" no || true
+    ;;
+  resolve)
+    case "${2:-}" in day|night) wallpaper_for "$2" ;; *) echo "usage: lucent-mode resolve day|night" >&2; exit 2 ;; esac
+    ;;
+  wallpaper)
+    goal=$(read_current)
+    goal=${goal:-$auto}
+    change_wallpaper "$goal" &
+    wallpaper=$!
+    if [ "$(chosen_palette)" = wallpaper ]; then
+      choose_palette "$goal"
+      put_border "$goal"
+      [ -n "${LUCENT_ONLY_STATE:-}" ] || apply_css_gtk "$goal"
+      put_menu "$goal"
+    fi
+    wait "$wallpaper" || true
+    ;;
+  menu)
+    goal=$(read_current)
+    choose_palette "${goal:-$auto}"
+    put_menu "${goal:-$auto}"
+    ;;
+  icons)
+    # The shell reads the icon theme only once, so it has to be Lucent's by then
+    # and not the one another desktop uses.
+    case "$(timeout 2 dconf read /org/gnome/desktop/interface/icon-theme 2>/dev/null || true)" in
+      "'Lucent3D"*) ;;
+      *)
+        keep_former_look
+        goal=$(read_override)
+        if [ "${goal:-$auto}" = night ]; then goal=Lucent3D-dark; else goal=Lucent3D; fi
+        timeout 2 dconf write /org/gnome/desktop/interface/icon-theme "'$goal'" 2>/dev/null || true
+        ;;
+    esac
+    ;;
+  animations)
+    case "${2:-toggle}" in
+      on) rm -f "$dir/no-window-animations" ;;
+      off) echo 1 > "$dir/no-window-animations" ;;
+      toggle) if placed no-window-animations; then rm -f "$dir/no-window-animations"; else echo 1 > "$dir/no-window-animations"; fi ;;
+      *) echo "usage: lucent-mode animations [on|off|toggle]" >&2; exit 2 ;;
+    esac
+    put_animations
+    ;;
+  effect)
+    case "${2:-}" in
+      wave|ripple) effect "$2" "${3:-0}" "${4:-0}" || exit 1 ;;
+      *) echo "usage: lucent-mode effect wave|ripple [x y]" >&2; exit 2 ;;
+    esac
+    ;;
+  status)
+    current=$(read_current)
+    manual=$(read_override)
+    echo "mode: ${current:-no state file (clock decides: $auto)}"
+    echo "period: $strip (automatic: $auto)"
+    if [ -n "$manual" ]; then echo "manual override: $manual until the period ends"; else echo "manual override: no"; fi
+    ;;
+  *)
+    echo "usage: lucent-mode [toggle|day|night|auto|resync|apply|wallpaper|menu|resolve day|night|status|animations on|off|effect wave|ripple]" >&2
+    exit 2
+    ;;
+esac
+
+if [ -n "$sheetLayer" ]; then
+  exec 9>&-
+  wait "$sheetLayer" || true
+fi

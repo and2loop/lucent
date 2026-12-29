@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Automatic day / night
+Name[es]=Día / noche automático
+Comment=Return to the time-based mode: day from 08:00 to 20:00, night otherwise
+Comment[es]=Vuelve al modo por horario: día de 08:00 a 20:00, noche el resto
+Exec=@BINDIR@/lucent-mode auto
+Icon=preferences-desktop-theme
+Categories=Settings;
+Terminal=false
+StartupNotify=false

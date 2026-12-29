@@ -1,0 +1,159 @@
+#!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bring ~/.config/lucent up to the current layout. Safe to run at every login.
+
+Settings that are already valid are left byte for byte as they are. Only store
+paths, which stop existing after an update and a garbage collection, and the
+file and field names of older versions are rewritten.
+"""
+import fcntl
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+
+SCHEMA = 2
+CONF = pathlib.Path(os.environ.get("LUCENT_DIR") or pathlib.Path(
+    os.environ.get("XDG_CONFIG_HOME") or pathlib.Path(os.environ["HOME"]) / ".config") / "lucent")
+STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path(os.environ["HOME"]) / ".local/state") / "lucent"
+CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path(os.environ["HOME"]) / ".cache")
+STORE = os.path.join("/nix", "store", "")
+# A bundled picture: copied to the store on its own, or inside a Lucent source tree.
+BUNDLED = re.compile(re.escape(STORE)
+                     + r"(?:[0-9a-z]{32}-|[^/]*/(?:.*/)?assets/wallpapers/|[^/]*lucent[^/]*/(?:.*/)?)"
+                     r"(day|night|valencia-day|valencia-night)\.jpg")
+
+
+def first_line(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def write(path, text):
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.replace(temporary, path)
+
+
+def logical(value):
+    found = BUNDLED.fullmatch(value)
+    return f"builtin:{found.group(1)}" if found else value
+
+
+def single_wallpaper():
+    """The former "wallpaper" file applied to day and night alike."""
+    old = CONF / "wallpaper"
+    if not old.is_file():
+        return
+    value = logical(first_line(old))
+    # Any other store path was never honoured and may be gone already.
+    if value and not value.startswith(STORE):
+        for slot in ("wallpaper-day", "wallpaper-night"):
+            if not (CONF / slot).exists():
+                write(CONF / slot, value + "\n")
+    old.unlink()
+
+
+def stored_wallpapers():
+    for slot in ("wallpaper-day", "wallpaper-night"):
+        path = CONF / slot
+        if path.is_file():
+            value = first_line(path)
+            if logical(value) != value:
+                write(path, logical(value) + "\n")
+
+
+def default_apps():
+    """Only the desktop identifier is kept; commands and icons are looked up when used."""
+    path = CONF / "defaults.json"
+    if not path.is_file():
+        return
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict):
+        return
+    changed = False
+    for chosen in saved.values():
+        if isinstance(chosen, dict) and chosen.get("id"):
+            for key in [k for k, v in chosen.items() if k != "id" and STORE in json.dumps(v)]:
+                del chosen[key]
+                changed = True
+    if changed:
+        write(path, json.dumps(saved, indent=2) + "\n")
+
+
+def renamed_files():
+    """Schema 2 gave these files their current names. An existing new file wins."""
+    for old, new in (("lockscreen-sin-heading", "lockscreen-no-cover"),
+                     ("clipboard-fixedOnes.json", "clipboard-pinned.json")):
+        if (CONF / old).is_file():
+            if (CONF / new).exists():
+                (CONF / old).unlink()
+            else:
+                (CONF / old).rename(CONF / new)
+    old, new = CONF / "screenList-views", CONF / "display-views"
+    if old.is_file():
+        # A list of displays already offered: both halves count.
+        lines = (new.read_text(encoding="utf-8") if new.is_file() else "").splitlines()
+        lines += [line for line in old.read_text(encoding="utf-8").splitlines() if line not in lines]
+        write(new, "".join(line + "\n" for line in lines))
+        old.unlink()
+
+
+def rename_keys(records, names):
+    """Rename the keys of a list of objects in place; True when something changed."""
+    changed = False
+    for record in records if isinstance(records, list) else ():
+        for old, new in names.items() if isinstance(record, dict) else ():
+            if old in record:
+                value = record.pop(old)
+                record.setdefault(new, value)
+                changed = True
+    return changed
+
+
+def renamed_fields():
+    """The same for the fields inside the files, keeping any other field."""
+    note = {"dateText": "date", "caption": "text", "warned": "notified"}
+    for path, names, pick in (
+            (CONF / "agenda.json", note, lambda d: d.get("notes") if isinstance(d, dict) else d),
+            (CONF / "clipboard-pinned.json", {"caption": "text"}, lambda d: d),
+            (STATE / "dock.json", {"pinnedOnes": "pinned"}, lambda d: [d])):
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if rename_keys(pick(data), names):
+                write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def old_previews():
+    """Clipboard previews are only a cache; they are made again when needed."""
+    shutil.rmtree(CACHE / "cliphist/lucent-meta", ignore_errors=True)
+
+
+def schema_version():
+    path = CONF / "schema-version"
+    current = first_line(path) if path.exists() else ""
+    if not current.isdigit() or int(current) < SCHEMA:
+        write(path, f"{SCHEMA}\n")
+
+
+def main():
+    CONF.mkdir(parents=True, exist_ok=True)
+    failed = False
+    with open(CONF / ".settings.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # One unreadable file must not keep the others from being migrated.
+        for step in (single_wallpaper, stored_wallpapers, default_apps, renamed_files, renamed_fields,
+                     old_previews, schema_version):
+            try:
+                step()
+            except (OSError, ValueError) as error:
+                print(f"lucent-migrate: {step.__name__}: {error}", file=sys.stderr)
+                failed = True
+    sys.exit(1 if failed else 0)
+
+
+main()

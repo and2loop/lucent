@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Wi-Fi and Bluetooth for the Control Center, and a few lists for Settings.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+unset LC_ALL
+export LC_MESSAGES=C LANGUAGE=C
+
+fields() {
+  sed -e 's/\\:/\x1f/g' | awk -F: -v OFS='\t' '{ for (i = 1; i <= NF; i++) gsub(/\x1f/, ":", $i); $1 = $1; print }'
+}
+
+ssids_saved() {
+  { nmcli -t -f NAME,TYPE connection show 2>/dev/null || true; } | fields | while IFS=$'\t' read -r label kindName; do
+    if [ "$kindName" = "802-11-wireless" ]; then
+      nmcli -g 802-11-wireless.ssid connection show id "$label" 2>/dev/null || true
+    fi
+  done
+}
+
+error() {
+  echo "lucent-panel: $*" >&2
+  exit 2
+}
+
+has_bus() {
+  local d=${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}
+  [[ $d != unix:path=* ]] && return 0
+  d=${d#unix:path=}
+  [ -S "${d%%[,;]*}" ]
+}
+has_bluez() {
+  has_bus || return 1
+  timeout 1 busctl --system call org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus NameHasOwner s org.bluez 2>/dev/null | grep -qx 'b true'
+}
+bt() {
+  if ! has_bluez; then
+    echo "lucent-panel: no Bluetooth" >&2
+    return 1
+  fi
+  timeout "${CAP_BT:-3}" bluetoothctl "$@"
+}
+
+order_network_quick() {
+  local radio ssid strength
+  radio=$(nmcli -t -f WIFI radio 2>/dev/null || echo disabled)
+  ssid="" strength=0
+  if [ "$radio" = "enabled" ]; then
+    IFS=$'\t' read -r ssid strength < <(nmcli -t -f IN-USE,SSID,SIGNAL device wifi list --rescan no 2>/dev/null \
+      | fields | awk -F'\t' -v OFS='\t' '$1 == "*" { print $2, $3; exit }') || true
+  fi
+  jq -cn --argjson wifi "$([ "$radio" = "enabled" ] && echo true || echo false)" --arg ssid "$ssid" \
+    --argjson strength "${strength:-0}" '{wifi: $wifi, ssid: $ssid, strength: $strength}'
+}
+
+order_state() {
+  local radio ssid strength isOn=false connected="" show
+  radio=$(nmcli -t -f WIFI radio 2>/dev/null || echo disabled)
+  ssid="" strength=0
+  if [ "$radio" = "enabled" ]; then
+    IFS=$'\t' read -r ssid strength < <(nmcli -t -f IN-USE,SSID,SIGNAL device wifi list --rescan no 2>/dev/null \
+      | fields | awk -F'\t' -v OFS='\t' '$1 == "*" { print $2, $3; exit }') || true
+  fi
+  if show=$(bt show 2>/dev/null); then
+    if grep -q "Powered: yes" <<<"$show"; then isOn=true; fi
+    connected=$({ bt devices Connected 2>/dev/null || true; } | sed -n 's/^Device [0-9A-F:]* //p' | jq -R . | jq -cs .)
+  fi
+  jq -cn --argjson wifi "$([ "$radio" = "enabled" ] && echo true || echo false)" --arg ssid "$ssid" \
+    --argjson strength "${strength:-0}" --argjson bt "$isOn" --argjson btc "${connected:-[]}" \
+    '{wifi: $wifi, ssid: $ssid, strength: $strength, bt: $bt, btConnected: $btc}'
+}
+
+order_networks() {
+  local rescan="${1:-auto}" saved
+  saved=$(ssids_saved | jq -R . | jq -cs .)
+  { nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list --rescan "$rescan" 2>/dev/null || true; } | fields \
+    | jq -R -c --argjson g "${saved:-[]}" -s '
+        split("\n") | map(select(length > 0) | split("\t")
+          | {isActive: (.[0] == "*"), ssid: .[1], strength: (.[2] | tonumber? // 0),
+             safety: (if .[3] == "" or .[3] == "--" then "" else .[3] end)})
+        | map(select(.ssid != "")) | group_by(.ssid)
+        | map((max_by(.strength)) + {isActive: (map(.isActive) | any)})
+        | map(. + {wasSaved: (.ssid as $s | $g | index($s) != null)})
+        | sort_by(-(if .isActive then 1000 else .strength end))'
+}
+
+order_bt() {
+  local isOn=false connected="" paired="" show
+  if show=$(bt show 2>/dev/null); then
+    if grep -q "Powered: yes" <<<"$show"; then isOn=true; fi
+    connected=$({ bt devices Connected 2>/dev/null || true; } | awk '{ print $2 }')
+    paired=$(bt devices Paired 2>/dev/null || true)
+  fi
+  printf '%s\n' "$paired" | sed -n 's/^Device \([0-9A-F:]*\) \(.*\)$/\1\t\2/p' \
+    | jq -R -c -s --argjson on "$isOn" --arg c "$connected" '
+        ($c | split("\n")) as $con
+        | {isOn: $on, deviceList: (split("\n") | map(select(length > 0) | split("\t")
+            | {mac: .[0], label: .[1], connected: (.[0] as $m | $con | index($m) != null)}))}'
+}
+
+safety_of() {
+  { nmcli -t -f SSID,SECURITY device wifi list --rescan no 2>/dev/null || true; } | fields \
+    | awk -F'\t' -v s="$1" '$1 == s { print $2; exit }'
+}
+
+KEY=""
+export -n KEY
+
+TMP_KEY="" PROFILE_A_TEST=""
+cleanup() {
+  [ -z "$TMP_KEY" ] || rm -f "$TMP_KEY"
+  [ -z "$PROFILE_A_TEST" ] || nmcli connection delete id "$PROFILE_A_TEST" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+sweep_leftovers() {
+  local label uuid fileName f pid
+  { nmcli -t -f NAME,UUID,FILENAME connection show 2>/dev/null || true; } | fields \
+    | while IFS=$'\t' read -r label uuid fileName; do
+      [[ ( "$fileName" == /run/* || "$fileName" == /var/run/* ) && "$label" =~ \ \(fresh\ ([0-9]+)\)$ ]] || continue
+      [ -e "/proc/${BASH_REMATCH[1]}" ] || nmcli connection delete uuid "$uuid" >/dev/null 2>&1 || true
+    done
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || return 0
+  for f in "$XDG_RUNTIME_DIR"/lucent-panel.*.*; do
+    [ -f "$f" ] || continue
+    pid=${f##*/lucent-panel.}
+    [ -e "/proc/${pid%%.*}" ] || rm -f -- "$f"
+  done
+}
+
+profile_of() {
+  local everything
+  everything=$({ nmcli -t -f UUID,TYPE,TIMESTAMP connection show 2>/dev/null || true; } | fields | sort -t$'\t' -k3,3nr \
+    | while IFS=$'\t' read -r uuid kindName _; do
+        if [ "$kindName" = "802-11-wireless" ] \
+          && [ "$(nmcli --escape no -g 802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null)" = "$1" ]; then
+          echo "$uuid"
+        fi
+      done)
+  echo "${everything%%$'\n'*}"
+}
+
+key_rejected() {
+  journalctl -q -o cat --since "@$1" -t wpa_supplicant 2>/dev/null \
+    | grep -E 'reason=WRONG_KEY|CTRL-EVENT-AUTH-REJECT.*auth_type=3.*status_code=15' >/dev/null
+}
+
+enable_with_key() {
+  local uuid="$1" rc=0 startMenu
+  TMP_KEY=$(umask 077 && mktemp "${XDG_RUNTIME_DIR:-/tmp}/lucent-panel.$$.XXXXXX")
+  local keyName="${KEY//\\/\\\\}"
+  keyName="${keyName// /\\ }"
+  keyName="${keyName//$'\t'/\\$'\t'}"
+  printf '802-11-wireless-security.psk:%s\n' "$keyName" > "$TMP_KEY"
+  keyName=""
+  startMenu=$(date +%s)
+  nmcli --wait 25 connection up uuid "$uuid" passwd-file "$TMP_KEY" || rc=$?
+  rm -f "$TMP_KEY"
+  if [ "$rc" != 0 ] && key_rejected "$startMenu"; then
+    echo "lucent-panel: password rejected" >&2
+  fi
+  return "$rc"
+}
+
+renew_key() {
+  local ssid="$1" old="$2" label backup
+  label=$(nmcli --escape no -g connection.id connection show uuid "$old")
+  PROFILE_A_TEST="$label (fresh $$)"
+  nmcli connection clone --temporary uuid "$old" "$PROFILE_A_TEST" >/dev/null 2>&1 || true
+  backup=$(nmcli -g connection.uuid connection show id "$PROFILE_A_TEST" 2>/dev/null) || true
+  [ -n "$backup" ] && [ "$backup" != "$old" ] || error "could not prepare the profile for $ssid"
+  if nmcli connection modify --temporary uuid "$backup" wifi-sec.psk "" && enable_with_key "$backup"; then
+    PROFILE_A_TEST=""
+    if nmcli connection modify uuid "$backup" connection.id "$label" >/dev/null 2>&1; then
+      nmcli connection delete uuid "$old" >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+  error "could not connect to $ssid"
+}
+
+connect_with_key() {
+  local ssid="$1" safety handling uuid old
+  safety=$(safety_of "$ssid")
+  case "$safety" in
+    *802.1X*) error "$ssid is an enterprise (802.1X) network: set it up in nm-connection-editor" ;;
+    *WEP*) error "$ssid uses WEP: set it up in nm-connection-editor" ;;
+    *WPA2*|*WPA1*) handling=wpa-psk ;;
+    *WPA3*) handling=sae ;;
+    *) handling=wpa-psk ;;
+  esac
+  old=$(profile_of "$ssid")
+  if [ -n "$old" ]; then
+    renew_key "$ssid" "$old"
+    return 0
+  fi
+  uuid=$(nmcli connection add type wifi con-name "$ssid" ifname '*' ssid "$ssid" \
+           wifi-sec.key-mgmt "$handling" 2>/dev/null \
+         | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1) || true
+  [ -n "$uuid" ] || error "could not create the profile for $ssid"
+  if enable_with_key "$uuid"; then
+    return 0
+  fi
+  nmcli connection delete uuid "$uuid" >/dev/null 2>&1 || true
+  error "could not connect to $ssid"
+}
+
+is_mac() {
+  [[ "$1" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]]
+}
+
+order="${1:-status}"
+shift || true
+order_settings() {
+  shell_ipc settings open "${1:-}" >/dev/null || { echo "lucent-panel: the shell is not running" >&2; exit 1; }
+}
+
+order_wallpapers() {
+  local pictures d base
+  local -a data
+  pictures=$(xdg-user-dir PICTURES 2>/dev/null || printf '%s/Pictures' "$HOME")
+  {
+    for d in "$pictures/Wallpapers" "${XDG_DATA_HOME:-$HOME/.local/share}/wallpapers"; do
+      [ ! -d "$d" ] || find "$d" -maxdepth 4 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) -not -name 'screenshot*' | sort
+    done
+    # Installed on the system: Plasma packages keep one picture per resolution.
+    IFS=: read -r -a data <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    for base in "${data[@]}"; do
+      for d in "$base"/wallpapers/*/contents/images; do
+        [ -d "$d" ] || continue
+        find -L "$d" -maxdepth 1 -type f \( -name '*.jpg' -o -name '*.png' \) | sort -V | tail -n 1
+      done
+    done
+  } | sed -n 1,7p
+}
+
+case "$order" in
+  settings) order_settings "${1:-}" ;;
+  wallpapers) order_wallpapers ;;
+  status) sweep_leftovers; order_state ;;
+  network-quick) order_network_quick ;;
+  networks)
+    case "${1:-auto}" in auto|yes|no) ;; *) error "networks: scan must be auto, yes or no" ;; esac
+    order_networks "${1:-auto}" ;;
+  bt) order_bt ;;
+  wifi)
+    case "${1:-}" in on|off) ;; *) error "wifi: on or off" ;; esac
+    nmcli radio wifi "$1" ;;
+  connect)
+    [ -n "${1:-}" ] || error "connect: missing SSID"
+    sweep_leftovers
+    if [ "${2:-}" = --password ]; then
+      IFS= read -r KEY || true
+      [ -n "$KEY" ] || error "connect: missing password"
+      connect_with_key "$1"
+    else
+      nmcli --wait 25 device wifi connect "$1"
+    fi ;;
+  bt-on) CAP_BT=10 bt power on ;;
+  bt-off) CAP_BT=10 bt power off ;;
+  bt-connect)
+    is_mac "${1:-}" || error "bt-connect: invalid MAC"
+    has_bluez || { echo "lucent-panel: no Bluetooth" >&2; exit 1; }
+    timeout 20 bluetoothctl connect "$1" ;;
+  bt-disconnect)
+    is_mac "${1:-}" || error "bt-disconnect: invalid MAC"
+    has_bluez || { echo "lucent-panel: no Bluetooth" >&2; exit 1; }
+    timeout 10 bluetoothctl disconnect "$1" ;;
+  *) echo "usage: lucent-panel <command> [args] (see the case list in this script)" >&2; exit 2 ;;
+esac

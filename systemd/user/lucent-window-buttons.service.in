@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Hides client-side window buttons of GTK applications in Niri
+After=graphical-session.target
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+
+[Service]
+ExecStart=@BINDIR@/lucent-window-buttons
+Type=oneshot
+
+[Install]
+WantedBy=graphical-session.target

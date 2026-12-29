@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lid closed: lock, unless another display is in use or logind is about to suspend.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+if outputs=$(niri msg --json outputs 2>/dev/null); then
+  if active=$(jq '[.[] | select(.current_mode != null)] | length' <<<"$outputs" 2>/dev/null) &&
+    external=$(jq '[.[] | select(.current_mode != null and (.name | startswith("eDP-") | not))] | length' <<<"$outputs" 2>/dev/null); then
+    if [ "${active:-0}" -gt 1 ] || [ "${external:-0}" -gt 0 ]; then exit 0; fi
+    if off=$(jq '[.[] | select(.current_mode == null and (.name | startswith("eDP-") | not))] | length' <<<"$outputs" 2>/dev/null) &&
+      [ "${off:-0}" -gt 0 ]; then
+      exec lucent-lock
+    fi
+  fi
+fi
+
+on_mains=0
+for supply in /sys/class/power_supply/*; do
+  [ -r "$supply/online" ] || continue
+  kind=""
+  [ -r "$supply/type" ] && kind=$(cat "$supply/type")
+  case "$kind:${supply##*/}" in
+    Mains:* | USB:* | USB_PD:* | USB_DCP:* | USB_C:* | *:ADP* | *:AC*)
+      if [ "$(cat "$supply/online")" = 1 ]; then
+        on_mains=1
+        break
+      fi
+      ;;
+  esac
+done
+if [ "$on_mains" -ne 1 ]; then
+  # On battery logind suspends, and the sleep hook locks; lock here only when
+  # something is holding that off.
+  inhibitors=$(systemd-inhibit --list --no-legend 2>/dev/null || true)
+  if grep -q 'handle-lid-switch' <<<"$inhibitors"; then exec lucent-lock; fi
+  exit 0
+fi
+
+exec lucent-lock

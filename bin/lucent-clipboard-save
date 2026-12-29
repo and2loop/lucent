@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Store what wl-paste hands over, leaving password managers and oversized data out.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+umask 077
+RUN="${XDG_RUNTIME_DIR:?missing XDG_RUNTIME_DIR}"
+kindName="${1:-text}"
+LIMIT=$((20 * 1024 * 1024))
+KINDS_SECRETS='^(x-kde-passwordManagerHint|application/x-keepass.*|application/x-bitwarden.*|application/x-1password.*)$'
+
+drain() {
+  cat >/dev/null || true
+}
+
+case "${CLIPBOARD_STATE:-data}" in
+  data) ;;
+  *)
+    drain
+    exit 0
+    ;;
+esac
+
+kinds=$(wl-paste --list-types 2>/dev/null || true)
+if grep -qiE "$KINDS_SECRETS" <<<"$kinds"; then
+  drain
+  exit 0
+fi
+
+tmp=""
+tmp_uri=""
+cleanup() {
+  [ -z "${tmp:-}" ] || rm -f -- "${tmp:?}"
+  [ -z "${tmp_uri:-}" ] || rm -f -- "${tmp_uri:?}"
+}
+trap cleanup EXIT
+
+tmp=$(mktemp "$RUN/.lucent-clip.XXXXXX")
+head -c $((LIMIT + 1)) >"$tmp" || true
+drain
+
+[ -s "$tmp" ] || exit 0
+[ "$(stat -c %s "$tmp")" -le "$LIMIT" ] || exit 0
+
+if [ "$kindName" = text ]; then
+  grep -q '[^[:space:]]' "$tmp" || exit 0
+fi
+
+is_uri_list() {
+  local found=0 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [ -z "$line" ] && continue
+    [[ "$line" == \#* ]] && continue
+    [[ "$line" == file://* ]] || return 1
+    found=1
+  done <"$1"
+  [ "$found" = 1 ]
+}
+
+if [ "$kindName" = text ] && grep -qx 'text/uri-list' <<<"$kinds"; then
+  if is_uri_list "$tmp"; then
+    lucent-clipboard store uri-list <"$tmp"
+    exit 0
+  fi
+  tmp_uri=$(mktemp "$RUN/.lucent-clip-uri.XXXXXX")
+  if timeout 1 wl-paste --no-newline --type text/uri-list >"$tmp_uri" 2>/dev/null \
+     && [ -s "$tmp_uri" ] && [ "$(stat -c %s "$tmp_uri")" -le "$LIMIT" ] && is_uri_list "$tmp_uri"; then
+    lucent-clipboard store uri-list <"$tmp_uri"
+    exit 0
+  fi
+fi
+
+lucent-clipboard store <"$tmp"

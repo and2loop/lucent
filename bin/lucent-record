@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Screen recording with wf-recorder, supervised so audio modules never leak.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+RUN="${XDG_RUNTIME_DIR:?missing XDG_RUNTIME_DIR}"
+STATE="$RUN/lucent-recording.json"
+PIDF="$RUN/lucent-recording.pid"
+STOPPING="$RUN/lucent-recording.stopping"
+FOLDER="${LUCENT_VIDEOS:-$HOME/Videos/Recordings}"
+ICON=media-record
+
+notifyUser() { notify-send -a Recording -i "$ICON" -- "$@" || true; }
+copy_file() {
+  local uri
+  uri=$(jq -rn --arg p "$1" '$p | @uri | gsub("%2F"; "/")') || return 1
+  printf 'file://%s\r\n' "$uri" | wl-copy --type text/uri-list >/dev/null 2>&1
+}
+
+notify_shell() {
+  shell_ipc recording refresh || true
+}
+
+WATCHDOG=0
+write_state() {
+  local tmp
+  tmp=$(mktemp "$RUN/.lucent-recording.XXXXXX")
+  jq -n --argjson isActive "$1" --argjson pid "$2" --argjson startEpoch "$3" \
+    --arg fileName "$4" --arg mode "$5" --arg audio "$6" --argjson watchdog "$WATCHDOG" \
+    '{isActive: $isActive, pid: $pid, startEpoch: $startEpoch, fileName: $fileName, mode: $mode, audio: $audio, watchdog: $watchdog}' >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$STATE"
+  notify_shell
+}
+
+write_pid() {
+  local tmp
+  tmp=$(mktemp "$RUN/.lucent-recording-pid.XXXXXX")
+  printf '%s\n' "$1" >"$tmp"
+  mv -f "$tmp" "$PIDF"
+}
+
+is_recorder() {
+  local pid=${1:-} arg0=""
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  IFS= read -r -d '' arg0 <"/proc/$pid/cmdline" || true
+  [ "${arg0##*/}" = "wf-recorder" ]
+}
+
+field() { jq -r "$1" "$STATE" 2>/dev/null || true; }
+
+read_state() {
+  ACTIVE=false PID="" START=0 FILE=""
+  [ -s "$STATE" ] || return 0
+  if [ "$(field '.isActive')" = "true" ]; then
+    PID=$(field '.pid')
+    START=$(field '.startEpoch')
+    FILE=$(field '.fileName')
+    if is_recorder "$PID"; then
+      ACTIVE=true
+    else
+      write_state false 0 0 "" "" ""
+      rm -f "$PIDF" "$STOPPING"
+    fi
+  fi
+}
+
+durationMs() {
+  local s=$1
+  if [ "$s" -ge 3600 ]; then
+    printf '%d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+  else
+    printf '%02d:%02d' $((s / 60)) $((s % 60))
+  fi
+}
+
+is_video() {
+  local n
+  n=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nw=1:nk=1 "$1" 2>/dev/null) || return 1
+  [[ "$n" =~ ^[1-9] ]]
+}
+
+notify_failure() {
+  if [ -e "$1" ]; then
+    notifyUser "$(tx "La grabación ha fallado" "Recording failed")" "$(tx "$(basename "$1") está incompleta" "$(basename "$1") is incomplete")"
+  else
+    notifyUser "$(tx "La grabación ha fallado" "Recording failed")"
+  fi
+}
+
+MODULES=()
+unload_modules() {
+  local m
+  for m in "${MODULES[@]}"; do
+    pactl unload-module "$m" >/dev/null 2>&1 || true
+  done
+  MODULES=()
+}
+
+# The default source, when it is a real input: with no microphone PipeWire
+# answers with the monitor of an output, or with nothing at all.
+microphone() {
+  local name
+  name=$(pactl get-default-source) || return 1
+  case "$name" in ""|@DEFAULT_SOURCE@|*.monitor|auto_null*) return 1 ;; esac
+  pactl list short sources | cut -f2 | grep -xF -- "$name" >/dev/null || return 1
+  printf '%s\n' "$name"
+}
+
+prepare_audio() {
+  DEVICE=""
+  local sink="" fontName="" id=""
+  case "$1" in
+    none) ;;
+    system)
+      sink=$(pactl get-default-sink) || return 1
+      [ -n "$sink" ] || return 1
+      DEVICE="$sink.monitor"
+      ;;
+    mic)
+      fontName=$(microphone) || return 2
+      DEVICE=$fontName
+      ;;
+    both)
+      sink=$(pactl get-default-sink) || return 1
+      [ -n "$sink" ] || return 1
+      fontName=$(microphone) || return 2
+      id=$(pactl load-module module-null-sink sink_name=lucent-mix \
+        'sink_properties=device.description=Mix-de-recording') || { unload_modules; return 1; }
+      [ -n "$id" ] || { unload_modules; return 1; }
+      MODULES+=("$id")
+      id=$(pactl load-module module-loopback "source=$sink.monitor" sink=lucent-mix latency_msec=30) || { unload_modules; return 1; }
+      [ -n "$id" ] || { unload_modules; return 1; }
+      MODULES+=("$id")
+      id=$(pactl load-module module-loopback "source=$fontName" sink=lucent-mix latency_msec=30 \
+        "source_output_properties=\"application.name=lucent-record lucent.recording=$$\"") || { unload_modules; return 1; }
+      [ -n "$id" ] || { unload_modules; return 1; }
+      MODULES+=("$id")
+      DEVICE="lucent-mix.monitor"
+      ;;
+  esac
+}
+
+unmute_own_streams() {
+  local i
+  for i in $(LC_ALL=C.UTF-8 pactl -f json list source-outputs 2>/dev/null |
+    jq -r --arg v "$$" '.[] | select(.mute and .properties["lucent.recording"] == $v) | .index'); do
+    pactl set-source-output-mute "$i" 0 || true
+  done
+}
+
+watch() {
+  local fileName=$1 mode=$2 audio=$3 geo=$4
+  local startEpoch pid rc=0 codec node live i
+  local -a audioArgs=() geoArgs=() codecs=()
+  PID_GRAB=""
+  CANCELLED=false
+  to_receive_signal() {
+    CANCELLED=true
+    : >"$STOPPING"
+    if [ -n "${PID_GRAB:-}" ]; then
+      kill -INT "$PID_GRAB" 2>/dev/null || true
+    fi
+  }
+  trap unload_modules EXIT
+  trap to_receive_signal TERM HUP INT
+  WATCHDOG=$$
+  write_state false 0 0 "" "" ""
+
+  local prepared=0
+  prepare_audio "$audio" || prepared=$?
+  if [ "$prepared" != 0 ]; then
+    if [ "$prepared" = 2 ]; then
+      notifyUser "$(tx "No hay ningún micrófono disponible" "No microphone available")"
+    else
+      notifyUser "$(tx "No se pudo preparar el audio" "Couldn't set up audio")" "$(tx "Revisa el micrófono y el sonido" "Check the microphone and sound")"
+    fi
+    unload_modules
+    WATCHDOG=0
+    write_state false 0 0 "" "" ""
+    exit 1
+  fi
+  [ -n "$DEVICE" ] && audioArgs=("--audio=$DEVICE")
+  [ -n "$geo" ] && geoArgs=(-g "$geo")
+
+  if [ -n "${LUCENT_CODEC:-}" ]; then
+    codecs=("$LUCENT_CODEC")
+  else
+    codecs=(h264_vaapi libx264)
+  fi
+
+  rm -f "$STOPPING"
+  live=false
+  for codec in "${codecs[@]}"; do
+    local -a vArgs=(-c "$codec")
+    if [ "$codec" = h264_vaapi ]; then
+      node=""
+      for i in /dev/dri/renderD*; do
+        [ -e "$i" ] && node=$i && break
+      done
+      [ -n "$node" ] || continue
+      vArgs+=(-d "$node")
+    else
+      vArgs+=(-x yuv420p -p preset=veryfast -p crf=24)
+    fi
+    PULSE_PROP="lucent.recording=$$" wf-recorder -f "$fileName" -D -r 60 "${vArgs[@]}" "${geoArgs[@]}" "${audioArgs[@]}" >/dev/null 2>&1 &
+    pid=$!
+    PID_GRAB=$pid
+    # The clock counts from here: the start-up check below is already on film.
+    startEpoch=$(date +%s)
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      [ "$CANCELLED" = true ] && break
+      sleep 0.1
+      kill -0 "$pid" 2>/dev/null || break
+      [ -z "$DEVICE" ] || unmute_own_streams
+    done
+    if [ "$CANCELLED" = true ]; then
+      kill -INT "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      rm -f -- "$fileName" "$STOPPING"
+      unload_modules
+      WATCHDOG=0
+      write_state false 0 0 "" "" ""
+      exit 0
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      live=true
+      break
+    fi
+    wait "$pid" 2>/dev/null || true
+    PID_GRAB=""
+    rm -f -- "$fileName"
+  done
+
+  if ! $live; then
+    notifyUser "$(tx "No se pudo empezar a grabar" "Couldn't start recording")" "$(tx "Vuelve a intentarlo" "Try again")"
+    unload_modules
+    WATCHDOG=0
+    write_state false 0 0 "" "" ""
+    exit 1
+  fi
+
+  write_pid "$pid"
+  write_state true "$pid" "$startEpoch" "$fileName" "$mode" "$audio"
+
+  while kill -0 "$pid" 2>/dev/null; do
+    wait "$pid" && rc=0 || rc=$?
+  done
+
+  local end dur sizeText
+  end=$(date +%s)
+  dur=$(durationMs $((end - startEpoch)))
+  rm -f "$PIDF"
+  unload_modules
+  WATCHDOG=0
+  local asked=false
+  if [ -e "$STOPPING" ] || [ "$rc" -eq 0 ]; then asked=true; fi
+  write_state false 0 0 "" "" ""
+  rm -f "$STOPPING"
+  if is_video "$fileName"; then
+    if $asked; then
+      sizeText=$(du -h -- "$fileName" | cut -f1)
+      local heading
+      heading="$(tx "Grabación guardada" "Recording saved")"
+      if copy_file "$fileName"; then heading="$(tx "Grabación copiada" "Recording copied")"; fi
+      notifyUser "$heading" "$dur · $sizeText · ${FOLDER/#"$HOME"/\~}"
+    else
+      notifyUser "$(tx "La grabación se detuvo por un error" "Recording stopped because of an error")" "$(tx "Puede haber quedado una parte en $(basename "$fileName")" "Part of it may be in $(basename "$fileName")")"
+    fi
+  elif $asked && [ ! -s "$fileName" ]; then
+    notifyUser "$(tx "Grabación demasiado corta" "Recording too short")" "$(tx "No se ha guardado" "It wasn't saved")"
+  else
+    notify_failure "$fileName"
+  fi
+}
+
+cmd_start() {
+  local mode=screen audio=none lag=0 geo="" fileName vig i
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mode) mode=${2:-}; shift 2 ;;
+      --audio) audio=${2:-}; shift 2 ;;
+      --delay) lag=${2:-}; shift 2 ;;
+      *) echo "lucent-record: unknown option $1" >&2; exit 2 ;;
+    esac
+  done
+  case "$mode" in screen | region) ;; *) echo "lucent-record: invalid mode (screen|region)" >&2; exit 2 ;; esac
+  case "$audio" in none | system | mic | both) ;; *) echo "lucent-record: invalid audio source" >&2; exit 2 ;; esac
+  [[ "$lag" =~ ^[0-9]+$ ]] || { echo "lucent-record: --delay must be a number of seconds" >&2; exit 2; }
+
+  exec 9>"$RUN/lucent-record.lock"
+  if ! flock -n 9; then
+    notifyUser "$(tx "Ya se está preparando una grabación" "A recording is already being set up")"
+    exit 0
+  fi
+
+  read_state
+  if [ "$ACTIVE" = true ]; then
+    notifyUser "$(tx "Ya estás grabando" "You're already recording")" "$(tx "Meta+Ctrl+Shift+R la detiene" "Meta+Ctrl+Shift+R stops it")"
+    exit 0
+  fi
+
+  if [ "$mode" = region ]; then
+    sleep 0.3
+    geo=$(slurp -d) || exit 0
+    [ -n "$geo" ] || exit 0
+  fi
+  [ "$lag" -gt 0 ] && sleep "$lag"
+
+  mkdir -p "$FOLDER"
+  fileName="$FOLDER/Recording-$(date +%Y-%m-%d_%H-%M-%S).mp4"
+  setsid "$0" _watch "$fileName" "$mode" "$audio" "$geo" >/dev/null 2>&1 9>&- &
+  vig=$!
+  for i in $(seq 1 50); do
+    sleep 0.1
+    if [ -s "$STATE" ] && [ "$(field '.isActive')" = "true" ]; then
+      exit 0
+    fi
+    kill -0 "$vig" 2>/dev/null || break
+  done
+  [ -s "$STATE" ] && [ "$(field '.isActive')" = "true" ] && exit 0
+  exit 1
+}
+
+cmd_stop() {
+  local i
+  read_state
+  if [ "$ACTIVE" != true ]; then
+    echo "No recording in progress."
+    exit 0
+  fi
+  : >"$STOPPING"
+  kill -INT "$PID" 2>/dev/null || true
+  for i in $(seq 1 100); do
+    is_recorder "$PID" || break
+    sleep 0.1
+  done
+  if is_recorder "$PID"; then
+    kill -KILL "$PID" 2>/dev/null || true
+    sleep 0.3
+  fi
+  for i in $(seq 1 30); do
+    [ "$(field '.isActive')" = "true" ] || break
+    sleep 0.1
+  done
+  if [ "$(field '.isActive')" = "true" ]; then
+    write_state false 0 0 "" "" ""
+    rm -f "$PIDF" "$STOPPING"
+    if is_video "$FILE"; then
+      notifyUser "$(tx "Grabación detenida" "Recording stopped")" "$(basename "$FILE") · $(durationMs $(($(date +%s) - START)))"
+    else
+      notify_failure "$FILE"
+    fi
+  fi
+}
+
+cmd_state() {
+  read_state
+  if [ -s "$STATE" ]; then
+    jq -c . "$STATE"
+  else
+    printf '{"isActive":false,"pid":0,"startEpoch":0,"fileName":"","mode":"","audio":""}\n'
+  fi
+}
+
+cmd_panel() {
+  shell_ipc recording panel ||
+    notifyUser "$(tx "El panel de grabación no responde" "The recording panel isn't responding")" "$(tx "Reinicia la shell: systemctl --user restart lucent-shell" "Restart the shell: systemctl --user restart lucent-shell")"
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  toggle)
+    read_state
+    if [ "$ACTIVE" = true ]; then cmd_stop; else cmd_panel; fi
+    ;;
+  status) cmd_state ;;
+  panel) cmd_panel ;;
+  _watch) shift; watch "$@" ;;
+  *)
+    echo "Usage: lucent-record start [--mode screen|region] [--audio none|system|mic|both] | stop | toggle | status | panel" >&2
+    exit 2
+    ;;
+esac

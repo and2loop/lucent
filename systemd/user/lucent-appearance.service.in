@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Keeps the look other desktops had while Niri runs, and gives it back at the end
+PartOf=graphical-session.target
+# Started before and stopped after everything that changes it, while dconf still answers.
+Before=lucent-shell.service lucent-mode.service lucent-window-buttons.service
+After=dbus.socket dbus.service dconf.service
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+X-SwitchMethod=keep-old
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=@BINDIR@/lucent-session-restore save
+ExecStop=@BINDIR@/lucent-session-restore
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Freeze the screen in greyscale while the shell asks to confirm a power action.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+if [ "${1:-}" = ipc ]; then
+  exec quickshell ipc --pid "${2:?}" call gray "${3:?}" >/dev/null 2>&1
+fi
+
+if session_locked; then exit 0; fi
+if grep -qs '"isActive": *true' "${XDG_RUNTIME_DIR:-/tmp}/lucent-recording.json"; then
+  exit 0
+fi
+if [ -n "${NIRI_SOCKET:-}" ] && casts=$(niri msg -j casts 2>/dev/null) && [ -n "$casts" ] && [ "$casts" != "[]" ]; then
+  exit 0
+fi
+
+exec 9>"$SCREEN_LOCK"
+flock -n -x 9 || exit 0
+
+exec env -u __QUICKSHELL_CRASH_INFO_FD -u __QUICKSHELL_CRASH_DUMP_PID QS_DISABLE_CRASH_HANDLER=1 \
+  setpriv --pdeathsig TERM quickshell --path "$LUCENT_SHARE_DIR/effects/gray.qml"

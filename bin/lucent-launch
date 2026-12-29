@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# lucent-launch LABEL COMMAND...: start an application and say so when it fails.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+label="${1:-}"
+shift || true
+[ "$#" -gt 0 ] || exit 2
+notify_user() { notify-send -a "Launcher" -u normal -i dialog-error "$1" "$2" || true; }
+could_not_open() { notify_user "$(tx "No se ha podido abrir $label" "Could not open $label")" "$1"; }
+
+program="$1"
+base="${program##*/}"
+if [ -z "$label" ]; then
+  label="$base"
+  [ "$label" != "gtk-launch" ] || label="${2:-gtk-launch}"
+fi
+
+if [[ "$program" == */* ]]; then
+  if [ ! -e "$program" ]; then
+    could_not_open "$(tx "No instalado" "Not installed")"
+    exit 127
+  fi
+  if [ -d "$program" ] || [ ! -x "$program" ]; then
+    could_not_open "$(tx "No es un programa" "Not a program")"
+    exit 126
+  fi
+else
+  # Lucent's own tools stay reachable; the program still gets the user's PATH.
+  found=$(PATH=$LUCENT_USER_PATH type -P -- "$program" || type -P -- "$program" || true)
+  if [ -z "$found" ]; then
+    could_not_open "$(tx "No instalado" "Not installed")"
+    exit 127
+  fi
+  shift
+  set -- "$found" "$@"
+fi
+
+if [ "$base" = "gtk-launch" ]; then
+  code=0
+  (user_environment; exec "$@") || code=$?
+  [ "$code" -ne 0 ] || exit 0
+  id="${2:-}"
+  id="${id%.desktop}"
+  found=""
+  IFS=: read -r -a dirs <<<"${XDG_DATA_HOME:-${HOME:-/nonexistent}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for dir in "${dirs[@]}"; do
+    if [ -n "$dir" ] && { [ -f "$dir/applications/$id.desktop" ] || [ -f "$dir/applications/${id//-//}.desktop" ]; }; then
+      found="$dir/applications"
+      break
+    fi
+  done
+  if [ -z "$found" ]; then
+    could_not_open "$(tx "No instalado" "Not installed")"
+  else
+    echo "lucent-launch: $id.desktop exists but gtk-launch failed (code $code)" >&2
+    could_not_open "$(tx "No se ha podido iniciar" "Failed to start")"
+  fi
+  exit "$code"
+fi
+
+# exec, so no shell stays behind each application; the notice is ready beforehand
+# because the environment is the user's own by then.
+notifier=$(type -P notify-send || true)
+title=$(tx "No se ha podido abrir $label" "Could not open $label")
+text=$(tx "No se ha podido iniciar" "Failed to start")
+shopt -s execfail
+user_environment
+exec "$@" || true
+[ -z "$notifier" ] || "$notifier" -a "Launcher" -u normal -i dialog-error "$title" "$text" || true
+exit 126

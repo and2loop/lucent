@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Screenshots, text recognition and the capture menu.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+ask_shell() { shell_ipc capture "$@"; }
+
+dir="${LUCENT_CAPTURES:-$HOME/Pictures/Screenshots}"
+mkdir -p "$dir"
+stamp() { date +%Y-%m-%d_%H-%M-%S; }
+iconName=preferences-desktop-screensaver
+
+to_clipboard() { wl-copy --type image/png < "$1"; }
+clear() { if [ "$(ask_shell prepare)" = true ]; then sleep 0.15; fi; }
+setaside() { exec 8>"$SCREEN_LOCK"; flock -s -w 5 8 || true; }
+release() { flock -u 8; }
+display() { ask_shell "done" "$1" "$2" >/dev/null || notify-send -i "$iconName" -t 3000 "$(tx "Captura copiada y guardada" "Screenshot copied and saved")"; }
+
+case "${1:-menu}" in
+  region)
+    clear
+    setaside
+    geo=$(slurp -d) || exit 0
+    [ -n "$geo" ] || exit 0
+    fileName="$dir/$(stamp).png"
+    grim -g "$geo" "$fileName"
+    release
+    to_clipboard "$fileName"
+    display "$fileName" "$geo"
+    ;;
+  screen)
+    clear
+    setaside
+    fileName="$dir/$(stamp).png"
+    grim "$fileName"
+    release
+    to_clipboard "$fileName"
+    display "$fileName" ""
+    ;;
+  window)
+    clear
+    setaside
+    ask_shell window true "$$" >/dev/null || true
+    id=$(niri msg -j pick-window | jq -r '.id // empty') || id=""
+    ask_shell window false "$$" >/dev/null || true
+    [ -n "$id" ] || exit 0
+    sleep 0.1
+    fileName="$dir/$(stamp).png"
+    niri msg action screenshot-window --id "$id" --path "$fileName"
+    for _ in {1..50}; do
+      tail -c 8 "$fileName" 2>/dev/null | grep -q IEND && break
+      sleep 0.1
+    done
+    release
+    display "$fileName" ""
+    ;;
+  annotate)
+    exec lucent-annotate-capture zone
+    ;;
+  ocr)
+    clear
+    setaside
+    geo=$(slurp -d) || exit 0
+    tmp=$(mktemp --suffix=.png)
+    trap 'rm -f "$tmp"' EXIT
+    grim -g "$geo" "$tmp"
+    release
+    text=$(tesseract "$tmp" - -l spa+eng 2>/dev/null || true)
+    if [ -z "${text//[$'\n\t ']/}" ]; then
+      notify-send -i "$iconName" -t 3000 "$(tx "No se ha encontrado texto" "No text found")"
+      exit 0
+    fi
+    printf '%s' "$text" | wl-copy
+    summaryText=$(printf '%s' "$text" | tr '\n' ' ' | cut -c1-80)
+    notify-send -i "$iconName" -t 4000 "$(tx "Texto copiado" "Text copied")" "$summaryText…"
+    ;;
+  menu)
+    if [ "$(ask_shell bar)" = true ]; then exit 0; fi
+    # Without the shell: the same choices in fuzzel.
+    region=$(tx "Zona" "Area") screen=$(tx "Pantalla completa" "Full screen")
+    annotate=$(tx "Zona con anotaciones" "Area with annotations") text=$(tx "Copiar texto" "Copy text")
+    stop=$(tx "Detener la grabación" "Stop recording")
+    options=("$region" "$screen" "$annotate" "$text")
+    if lucent-record status 2>/dev/null | grep -q '"isActive":true'; then options=("$stop" "${options[@]}"); fi
+    option=$(printf '%s\n' "${options[@]}" | fuzzel --config "$LUCENT_SHARE_DIR/config/fuzzel.ini" --dmenu \
+      --prompt "$(tx "Captura: " "Capture: ")" --lines "${#options[@]}" --width 28) || exit 0
+    case "$option" in
+      "$stop") exec lucent-record stop ;;
+      "$region") exec "$self" region ;;
+      "$screen") exec "$self" screen ;;
+      "$annotate") exec "$self" annotate ;;
+      "$text") exec "$self" ocr ;;
+    esac
+    ;;
+  cleanup)
+    find "$dir" -type f -mtime +30 -delete 2>/dev/null || true
+    ;;
+  *)
+    echo "usage: lucent-capture region|window|screen|annotate|ocr|menu|cleanup" >&2
+    exit 1
+    ;;
+esac

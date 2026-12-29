@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Keep a copy of a state file that no longer parses before it is written again.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+source="${1:?usage: lucent-backup-corrupt FILE}"
+[ -f "$source" ] || exit 0
+target="$source.corrupt"
+if [ -e "$target" ]; then target="$source.corrupt.$(date +%Y%m%d-%H%M%S)"; fi
+cp -n -- "$source" "$target"

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Start the desktop shell with the facts its Paths.qml reads from the environment.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+LUCENT_SHARE_DIR=${LUCENT_SHARE_DIR:-${self%/bin/*}/share/lucent}
+# shellcheck source=../lib/common.sh
+. "$LUCENT_SHARE_DIR/lib/common.sh"
+
+user=$(id -un)
+export LUCENT_USER_NAME=$user
+full_name=$(getent passwd "$user" | cut -d: -f5 | cut -d, -f1) || full_name=""
+export LUCENT_FULL_NAME=${full_name:-$user}
+LUCENT_MACHINE=$(uname -n)
+LUCENT_SYSTEM=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -n 1) || LUCENT_SYSTEM=""
+export LUCENT_MACHINE LUCENT_SYSTEM
+export LUCENT_BIN_DIR LUCENT_ICON_BROWSER LUCENT_AVATAR LUCENT_WALLPAPER_DAY LUCENT_WALLPAPER_NIGHT \
+  LUCENT_PAM_SERVICE LUCENT_PAM_DIR
+for role in TERMINAL FILES EDITOR BROWSER; do
+  export "LUCENT_DEFAULT_$role" "LUCENT_BIN_$role" "LUCENT_NAME_$role"
+done
+
+# The first PAM service that exists; without one no password would be accepted.
+if [ -z "${LUCENT_PAM_SERVICE:-}" ]; then
+  for name in lucent-lockscreen swaylock login; do
+    for dir in /etc/pam.d /usr/lib/pam.d; do
+      [ -e "$dir/$name" ] || continue
+      LUCENT_PAM_SERVICE=$name LUCENT_PAM_DIR=$dir
+      break 2
+    done
+  done
+fi
+
+# Quickshell uses jemalloc, which keeps one arena per core by default. A mostly
+# idle shell needs one, and freed memory goes back at once: about 30 MiB less, at no visible cost.
+export MALLOC_CONF=${MALLOC_CONF:-narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0}
+export QT_QPA_PLATFORMTHEME=${QT_QPA_PLATFORMTHEME:-gtk3}
+entry=shell
+if [ "${1:-}" = lockscreen ]; then
+  entry=shell/lockscreen.qml
+else
+  # Files of an older version take their current names before the shell reads them.
+  lucent-migrate || true
+  # Qt picks the icon theme once, at start, and that can be before lucent-mode has
+  # applied the look of this session.
+  lucent-mode icons || true
+fi
+exec quickshell --path "$LUCENT_SHARE_DIR/$entry"

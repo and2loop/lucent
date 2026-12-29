@@ -1,0 +1,5 @@
+result
+result-*
+__pycache__/
+assets/icons/src/build/
+.local-hygiene-patterns

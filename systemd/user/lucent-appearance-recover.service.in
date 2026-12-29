@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Gives the look back in another desktop after a Niri session that was cut short
+ConditionEnvironment=!XDG_CURRENT_DESKTOP=niri
+ConditionPathExists=%S/lucent/appearance
+
+[Service]
+ExecStart=@BINDIR@/lucent-session-restore
+Type=oneshot
+
+[Install]
+WantedBy=graphical-session.target

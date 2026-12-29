@@ -1,0 +1,645 @@
+#!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Back end of the Settings window.
+
+Every file is written atomically; niri fragments are validated before they
+replace the previous one, so a bad value never reaches the running session.
+"""
+import configparser
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.environ.get("LUCENT_SHARE_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "share/lucent"), "lib"))
+import lucentlib  # noqa: E402
+
+SHARE = lucentlib.start(__file__)
+HOME = pathlib.Path(os.environ["HOME"])
+CONF = pathlib.Path(os.environ.get("LUCENT_DIR")
+                    or pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "lucent")
+
+
+def tool(name):
+    """A command by name; LUCENT_TOOL_<NAME> replaces it in the tests."""
+    return os.environ.get("LUCENT_TOOL_" + name.upper().replace("-", "_")) or name
+
+
+def run(*args, check=True):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, check=check, timeout=15)
+
+
+def fail(message):
+    print(f"lucent-config: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def write_atomic(path, text, validate=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        if validate:
+            result = run(tool("niri"), "validate", "-c", temporary, check=False)
+            if result.returncode != 0:
+                fail(f"niri rejected {path.name}: {result.stderr.strip()}")
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+@contextlib.contextmanager
+def locked():
+    CONF.mkdir(parents=True, exist_ok=True)
+    with open(CONF / ".settings.lock", "w") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def kdl_string(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+# Displays ------------------------------------------------------------------
+
+SCALES = ("1", "1.25", "1.5", "1.75", "2")
+TRANSFORMS = ("normal", "90", "180", "270")
+
+
+def niri_outputs():
+    return json.loads(run(tool("niri"), "msg", "--json", "outputs").stdout)
+
+
+def is_active(output):
+    return output.get("current_mode") is not None
+
+
+def mode_name(mode):
+    return f"{mode['width']}x{mode['height']}@{mode['refresh_rate'] / 1000:.3f}"
+
+
+def outputs_kdl(state):
+    blocks = ["// Written by Lucent Settings.\n"]
+    for name, values in sorted(state.items()):
+        lines = []
+        if values.get("off"):
+            lines.append("off")
+        if "mode" in values:
+            lines.append(f"mode {kdl_string(values['mode'])}")
+        if "scale" in values:
+            lines.append(f"scale {float(values['scale'])}")
+        if "transform" in values:
+            lines.append(f"transform {kdl_string(values['transform'])}")
+        if "x" in values and "y" in values:
+            lines.append(f"position x={int(values['x'])} y={int(values['y'])}")
+        if lines:
+            body = "".join(f"    {line}\n" for line in lines)
+            blocks.append(f"output {kdl_string(name)} {{\n{body}}}\n")
+    return "".join(blocks)
+
+
+def save_outputs(state):
+    write_atomic(CONF / "outputs.kdl", outputs_kdl(state), validate=True)
+    write_atomic(CONF / "outputs.json", json.dumps(state, indent=2) + "\n")
+
+
+def positions(outputs, name, side):
+    """Logical positions that put `name` on one side of the other active outputs."""
+    moved = outputs[name]["logical"]
+    others = {n: o["logical"] for n, o in outputs.items() if n != name and o.get("logical")}
+    left = min(o["x"] for o in others.values())
+    top = min(o["y"] for o in others.values())
+    right = max(o["x"] + o["width"] for o in others.values())
+    bottom = max(o["y"] + o["height"] for o in others.values())
+    place = {
+        "left": (left - moved["width"], top),
+        "right": (right, top),
+        "above": (left + (right - left - moved["width"]) // 2, top - moved["height"]),
+        "below": (left + (right - left - moved["width"]) // 2, bottom),
+    }[side]
+    result = {n: (o["x"], o["y"]) for n, o in others.items()}
+    result[name] = place
+    shift_x = min(x for x, _ in result.values())
+    shift_y = min(y for _, y in result.values())
+    return {n: (x - shift_x, y - shift_y) for n, (x, y) in result.items()}
+
+
+def current_value(output, key):
+    if key == "mode":
+        return mode_name(output["modes"][output["current_mode"]]) if is_active(output) else ""
+    logical = output.get("logical") or {}
+    if key == "scale":
+        return float(logical.get("scale", 0))
+    name = str(logical.get("transform", "Normal"))
+    return "normal" if name == "Normal" else name.replace("_", "")
+
+
+def apply_live(name, output, key, value):
+    """Change one output now, without writing anything, and check that Niri did it."""
+    if key == "mode":
+        if value not in [mode_name(m) for m in output["modes"]]:
+            fail(f"{name} has no mode {value}")
+        wanted = value
+    elif key == "scale":
+        # Reverting may restore a scale Niri picked itself, outside the offered ones.
+        try:
+            wanted = float(value)
+        except ValueError:
+            wanted = 0
+        if not 0.25 <= wanted <= 4:
+            fail(f"unsupported scale {value}")
+    elif key == "transform":
+        if value not in TRANSFORMS:
+            fail(f"unsupported transform {value}")
+        wanted = value
+    else:
+        fail(f"unknown setting {key}")
+    result = run(tool("niri"), "msg", "output", name, key, value, check=False)
+    if result.returncode != 0:
+        fail(f"niri rejected {key} {value}: {result.stderr.strip()}")
+    for _ in range(20):
+        found = current_value(niri_outputs().get(name, {"modes": []}), key)
+        if (abs(found - wanted) < 0.01) if key == "scale" else found == wanted:
+            return
+        time.sleep(0.1)
+    fail(f"niri did not apply {key} {value}")
+
+
+def output_entry(state, key, value):
+    if key == "scale" and value not in SCALES:
+        fail(f"unsupported scale {value}")
+    state[key] = float(value) if key == "scale" else value
+
+
+def outputs_set(name, key, value):
+    outputs = niri_outputs()
+    if name not in outputs:
+        fail(f"unknown output {name}")
+    output = outputs[name]
+    state = load_json(CONF / "outputs.json")
+    entry = state.setdefault(name, {})
+    if key in ("mode", "scale", "transform"):
+        if key == "scale" and value not in SCALES:
+            fail(f"unsupported scale {value}")
+        apply_live(name, output, key, value)
+        output_entry(entry, key, value)
+    elif key == "enabled":
+        on = value == "on"
+        if not on and not any(is_active(o) for n, o in outputs.items() if n != name):
+            fail("refusing to turn off the last active display")
+        run(tool("niri"), "msg", "output", name, "on" if on else "off")
+        entry.pop("off", None)
+        if not on:
+            entry["off"] = True
+    elif key == "arrange":
+        if value not in ("left", "right", "above", "below"):
+            fail(f"unsupported arrangement {value}")
+        active = {n: o for n, o in outputs.items() if o.get("logical")}
+        if name not in active or len(active) < 2:
+            fail("arrangement needs two active displays")
+        for other, (x, y) in positions(active, name, value).items():
+            run(tool("niri"), "msg", "output", other, "position", "set", "--", x, y)
+            state.setdefault(other, {}).update(x=x, y=y)
+        entry["side"] = value
+        side = {"left": "left", "right": "right", "above": "above"}.get(value)
+        if side:
+            write_atomic(CONF / "display-side", side + "\n")
+    else:
+        fail(f"unknown setting {key}")
+    save_outputs(state)
+
+
+def outputs_try(name, key, value):
+    outputs = niri_outputs()
+    if name not in outputs:
+        fail(f"unknown output {name}")
+    apply_live(name, outputs[name], key, value)
+
+
+def outputs_keep(name, key, value):
+    """Write a change that was tried and confirmed."""
+    outputs = niri_outputs()
+    if name not in outputs or key not in ("mode", "scale", "transform"):
+        fail(f"nothing to keep for {name} {key}")
+    if key == "mode" and value not in [mode_name(m) for m in outputs[name]["modes"]]:
+        fail(f"{name} has no mode {value}")
+    if key == "transform" and value not in TRANSFORMS:
+        fail(f"unsupported transform {value}")
+    state = load_json(CONF / "outputs.json")
+    output_entry(state.setdefault(name, {}), key, value)
+    save_outputs(state)
+
+
+def outputs_rescue():
+    """Never leave the session without a lit display (e.g. the other one was unplugged)."""
+    outputs = niri_outputs()
+    if not outputs or any(is_active(o) for o in outputs.values()):
+        return
+    state = load_json(CONF / "outputs.json")
+    for name in outputs:
+        run(tool("niri"), "msg", "output", name, "on", check=False)
+        state.get(name, {}).pop("off", None)
+    save_outputs(state)
+
+
+# Keyboard, touchpad and mouse ------------------------------------------------
+
+def input_defaults():
+    return {
+        "layout": os.environ.get("LUCENT_KEYBOARD_LAYOUT") or "us",
+        "touchpad_natural": True,
+        "touchpad_tap": True,
+        "touchpad_dwt": True,
+        "touchpad_speed": 0.0,
+        "mouse_natural": False,
+        "mouse_speed": 0.0,
+        "mouse_flat": True,
+    }
+
+
+def input_state():
+    state = input_defaults()
+    saved = load_json(CONF / "input.json")
+    state.update({k: v for k, v in saved.items() if k in state and type(v) is type(state[k])})
+    return state
+
+
+def input_kdl(state):
+    default = input_defaults()
+    variant = os.environ.get("LUCENT_KEYBOARD_VARIANT", "") if state["layout"] == default["layout"] else ""
+    touchpad = [flag for flag, key in (("tap", "touchpad_tap"), ("dwt", "touchpad_dwt"),
+                                       ("natural-scroll", "touchpad_natural")) if state[key]]
+    touchpad += [f"accel-speed {state['touchpad_speed']:.2f}", 'accel-profile "adaptive"',
+                 'click-method "button-areas"', 'tap-button-map "left-right-middle"',
+                 'scroll-method "two-finger"']
+    mouse = ["natural-scroll"] if state["mouse_natural"] else []
+    mouse += [f"accel-speed {state['mouse_speed']:.2f}",
+              f'accel-profile "{"flat" if state["mouse_flat"] else "adaptive"}"']
+
+    def block(name, lines):
+        return f"    {name} {{\n" + "".join(f"        {line}\n" for line in lines) + "    }\n"
+
+    keyboard = (f"    keyboard {{\n        xkb {{\n            layout {kdl_string(state['layout'])}\n"
+                f"            variant {kdl_string(variant)}\n        }}\n    }}\n")
+    return ("// Written by Lucent Settings.\ninput {\n" + keyboard
+            + block("touchpad", touchpad) + block("mouse", mouse) + "}\n")
+
+
+def input_set(key, value):
+    state = input_state()
+    if key not in state:
+        fail(f"unknown setting {key}")
+    if key == "layout":
+        if not re.fullmatch(r"[a-z]{2,8}(,[a-z]{2,8}){0,3}", value):
+            fail(f"invalid layout code {value}")
+        if run(tool("xkbcli"), "compile-keymap", "--layout", value, check=False).returncode != 0:
+            fail(f"XKB does not know the layout {value}")
+        state[key] = value
+    elif key.endswith("_speed"):
+        state[key] = round(max(-1.0, min(1.0, float(value))), 2)
+    else:
+        state[key] = value == "true"
+    write_atomic(CONF / "input.kdl", input_kdl(state), validate=True)
+    write_atomic(CONF / "input.json", json.dumps({**load_json(CONF / "input.json"), **state}, indent=2) + "\n")
+
+
+# Idle and lock ---------------------------------------------------------------
+
+IDLE_CHOICES = {
+    "lock": (0, 2, 5, 10, 15, 30),
+    "screen_off": (0, 5, 7, 10, 15, 30),
+    "suspend_battery": (0, 15, 30, 60),
+}
+IDLE_DEFAULTS = {"lock": 5, "screen_off": 7, "suspend_battery": 0}
+
+
+def idle_state():
+    state = dict(IDLE_DEFAULTS)
+    try:
+        lines = (CONF / "idle.conf").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return state
+    for line in lines:
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key in state and value.strip().isdigit() and int(value) in IDLE_CHOICES[key]:
+            state[key] = int(value)
+    return state
+
+
+def idle_argv(state):
+    displays, lock, niri = tool("lucent-displays"), tool("lucent-lock"), tool("niri")
+    wake = f"{niri} msg action power-on-monitors"
+    argv = [tool("swayidle"), "-w"]
+    if state["lock"]:
+        argv += ["timeout", str(state["lock"] * 60), f"{displays} in-use || {lock}"]
+        argv += ["timeout", "7200", lock]
+    if state["screen_off"]:
+        argv += ["timeout", str(state["screen_off"] * 60),
+                 f"{displays} in-use || {niri} msg action power-off-monitors", "resume", wake]
+    if state["suspend_battery"]:
+        argv += ["timeout", str(state["suspend_battery"] * 60),
+                 f"{displays} in-use || {tool('lucent-config')} idle suspend"]
+    return argv + ["after-resume", wake]
+
+
+def on_battery():
+    root = os.environ.get("LUCENT_POWER_SUPPLY", "/sys/class/power_supply")
+    for supply in glob.glob(f"{root}/*"):
+        with contextlib.suppress(OSError):
+            if (pathlib.Path(supply, "type").read_text().strip() == "Battery"
+                    and pathlib.Path(supply, "status").read_text().strip() == "Discharging"):
+                return True
+    return False
+
+
+def lid_mode_holding():
+    """Stay on with lid closed: never suspend a closed laptop that asked to stay on."""
+    closed = any("closed" in pathlib.Path(f).read_text()
+                 for f in glob.glob("/proc/acpi/button/lid/*/state"))
+    if not closed:
+        return False
+    listing = run(tool("systemd-inhibit"), "--list", "--no-legend", check=False).stdout
+    return "lucent-panel" in listing
+
+
+def idle_command(args):
+    if args[0] == "set":
+        key, value = args[1], args[2]
+        if key not in IDLE_CHOICES or not value.isdigit() or int(value) not in IDLE_CHOICES[key]:
+            fail(f"unsupported timer {key}={value}")
+        with locked():
+            state = idle_state()
+            state[key] = int(value)
+            try:
+                old = (CONF / "idle.conf").read_text(encoding="utf-8").splitlines()
+            except OSError:
+                old = []
+            unknown = [line for line in old if line.partition("=")[0].strip() not in state]
+            lines = [f"{k}={v}" for k, v in state.items()] + unknown
+            write_atomic(CONF / "idle.conf", "".join(f"{line}\n" for line in lines))
+        run(tool("systemctl"), "--user", "try-restart", "lucent-idle.service", check=False)
+    elif args[0] == "argv":
+        print(json.dumps(idle_argv(idle_state())))
+    elif args[0] == "run":
+        argv = idle_argv(idle_state())
+        os.execvp(argv[0], argv)
+    elif args[0] == "suspend":
+        if on_battery() and not lid_mode_holding():
+            run(tool("systemctl"), "suspend")
+    else:
+        fail("usage: idle set|argv|run|suspend")
+
+
+# Default applications ----------------------------------------------------------
+
+ROLES = {
+    "browser": ("x-scheme-handler/https", "x-scheme-handler/http", "text/html"),
+    "files": ("inode/directory",),
+    "terminal": (),
+    "editor": ("text/plain",),
+    "images": ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/tiff"),
+    "video": ("video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo"),
+}
+
+
+def data_dirs():
+    home = os.environ.get("XDG_DATA_HOME") or str(HOME / ".local/share")
+    system = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return [home] + [d for d in system.split(":") if d]
+
+
+def desktop_entries():
+    found = {}
+    for base in data_dirs():
+        root = os.path.join(base, "applications")
+        for path in sorted(glob.glob(f"{root}/**/*.desktop", recursive=True)):
+            identifier = os.path.relpath(path, root).replace("/", "-")[: -len(".desktop")]
+            if identifier in found:
+                continue
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            parser.optionxform = str
+            try:
+                parser.read(path, encoding="utf-8")
+                found[identifier] = dict(parser["Desktop Entry"])
+            except (OSError, KeyError, UnicodeError, configparser.Error):
+                continue
+    return found
+
+
+def usable(entry):
+    if entry.get("Type") != "Application" or not entry.get("Exec"):
+        return False
+    if "true" in (entry.get("Hidden"), entry.get("NoDisplay")):
+        return False
+    return not entry.get("TryExec") or shutil.which(entry["TryExec"]) is not None
+
+
+def handles(entry, role):
+    if role == "terminal":
+        return "TerminalEmulator" in entry.get("Categories", "").split(";")
+    mimes = entry.get("MimeType", "").split(";")
+    return ROLES[role][0] in mimes or (role in ("images", "video") and any(m in mimes for m in ROLES[role]))
+
+
+def command_of(entry):
+    words = shlex.split(entry["Exec"])
+    return [w.replace("%%", "%") for w in words if not re.fullmatch(r"%[a-zA-Z]", w)]
+
+
+def describe(identifier, entry, language):
+    name = entry.get(f"Name[{language}]") or entry.get("Name") or identifier
+    return {"id": identifier, "name": name, "icon": entry.get("Icon", ""),
+            "command": command_of(entry), "terminal": entry.get("Terminal") == "true",
+            "wmClass": entry.get("StartupWMClass", "")}
+
+
+def chosen_id(saved, role):
+    chosen = saved.get(role)
+    return str(chosen.get("id") or "") if isinstance(chosen, dict) else ""
+
+
+def apps_list(language):
+    entries = desktop_entries()
+    saved = load_json(CONF / "defaults.json")
+    fallbacks = {r: os.environ.get(f"LUCENT_DEFAULT_{r.upper()}", "") for r in ROLES}
+    result = {}
+    for role, mimes in ROLES.items():
+        options = [describe(i, e, language) for i, e in entries.items() if usable(e) and handles(e, role)]
+        options.sort(key=lambda o: (o["name"].lower(), o["id"]))
+        current = chosen_id(saved, role)
+        if not current and mimes:
+            current = run(tool("xdg-mime"), "query", "default", mimes[0], check=False).stdout.strip()
+            current = current.removesuffix(".desktop")
+        current = current or fallbacks[role]
+        result[role] = {"current": current, "options": options}
+    return result
+
+
+def app_names(language):
+    """Names as the desktop files give them in the interface language."""
+    entries = desktop_entries().items()
+    if language == "en":
+        return {i: e["Name"] for i, e in entries if e.get("Name")}
+    # Without a translation the configured label stays ("Terminal", not "Foot").
+    return {i: n for i, e in entries if (n := describe_name(i, e, language)) != e.get("Name", i)}
+
+
+def describe_name(identifier, entry, language):
+    keys = [f"Name[{language}_ES]", f"Name[{language}]"] if language != "en" else []
+    return next((entry[k] for k in keys if entry.get(k)), entry.get("Name") or identifier)
+
+
+def apps_set(role, identifier):
+    entry = desktop_entries().get(identifier)
+    if role not in ROLES or entry is None or not usable(entry) or not handles(entry, role):
+        fail(f"{identifier} cannot be the default {role}")
+    declared = entry.get("MimeType", "").split(";")
+    mimes = [m for i, m in enumerate(ROLES[role]) if i == 0 or m in declared]
+    if mimes:
+        # xdg-mime would replace a managed (Home Manager) link with its own file.
+        listing = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "mimeapps.list"
+        if listing.exists() and not os.access(listing, os.W_OK):
+            fail("mimeapps-readonly")
+        result = run(tool("xdg-mime"), "default", f"{identifier}.desktop", *mimes, check=False)
+        if result.returncode != 0:
+            fail(f"xdg-mime failed: {result.stderr.strip()}")
+    else:
+        config = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+        write_atomic(config / "xdg-terminals.list", f"{identifier}.desktop\n")
+    # Only the identifier: the command and icon it stands for change with every update.
+    saved = load_json(CONF / "defaults.json")
+    saved[role] = {"id": identifier}
+    write_atomic(CONF / "defaults.json", json.dumps(saved, indent=2) + "\n")
+
+
+def apps_open(role, extra):
+    entry = desktop_entries().get(chosen_id(load_json(CONF / "defaults.json"), role))
+    command = command_of(entry) if entry and usable(entry) else []
+    if command and entry.get("Terminal") == "true":
+        command = [os.environ.get("LUCENT_BIN_TERMINAL", ""), "-e"] + command
+    if not command or not shutil.which(command[0]):
+        command = [os.environ.get(f"LUCENT_BIN_{role.upper()}", "")]
+    if not command[0] or not shutil.which(command[0]):
+        fail(f"no application for {role}")
+    argv = command + extra
+    # Found with Lucent's PATH, run with the user's own environment.
+    os.execve(shutil.which(argv[0]) or argv[0], argv, lucentlib.user_environment())
+
+
+# About -------------------------------------------------------------------------
+
+def first_match(path, pattern):
+    try:
+        found = re.search(pattern, pathlib.Path(path).read_text(encoding="utf-8"), re.M)
+    except OSError:
+        return ""
+    return found.group(1).strip() if found else ""
+
+
+def output_of(*command):
+    """What a command prints, or nothing: one missing tool must not empty the whole page."""
+    try:
+        return run(*command, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def gpu_names():
+    names = []
+    for line in output_of(tool("lspci"), "-mm").splitlines():
+        parts = shlex.split(line)
+        if len(parts) > 3 and re.search(r"VGA|3D|Display", parts[1]):
+            vendor = re.sub(r" (Corporation|Inc\.)|,? ?Inc\.", "", parts[2])
+            names.append(f"{vendor} {parts[3]}")
+    return " · ".join(names) or "—"
+
+
+def about():
+    memory = first_match("/proc/meminfo", r"^MemTotal:\s+(\d+)")
+    displays = []
+    with contextlib.suppress(Exception):
+        for name, output in sorted(niri_outputs().items()):
+            if is_active(output):
+                mode = output["modes"][output["current_mode"]]
+                scale = (output.get("logical") or {}).get("scale", 1)
+                displays.append(f"{name}: {mode['width']}×{mode['height']} @ "
+                                f"{mode['refresh_rate'] / 1000:.0f} Hz, {scale:g}×")
+    niri = output_of(tool("niri"), "--version").strip().removeprefix("niri ")
+    return {
+        "lucent": os.environ.get("LUCENT_VERSION", ""),
+        "system": first_match("/etc/os-release", r'^PRETTY_NAME="?([^"\n]+)'),
+        "niri": niri,
+        "kernel": os.uname().release,
+        "cpu": first_match("/proc/cpuinfo", r"^model name\s*:\s*(.+)$"),
+        "gpu": gpu_names(),
+        "ram": f"{int(memory) / 1048576:.1f} GiB" if memory else "",
+        "displays": " · ".join(displays),
+    }
+
+
+def main(args):
+    group, rest = args[0], args[1:]
+    if group == "outputs" and rest[0] == "set":
+        with locked():
+            outputs_set(*rest[1:4])
+    elif group == "outputs" and rest[0] == "try":
+        with locked():
+            outputs_try(*rest[1:4])
+    elif group == "outputs" and rest[0] == "keep":
+        with locked():
+            outputs_keep(*rest[1:4])
+    elif group == "outputs" and rest[0] == "rescue":
+        with locked():
+            outputs_rescue()
+    elif group == "input" and rest[0] == "set":
+        with locked():
+            input_set(*rest[1:3])
+    elif group == "input" and rest[0] == "get":
+        print(json.dumps(input_state()))
+    elif group == "idle" and rest[0] == "get":
+        print(json.dumps(idle_state()))
+    elif group == "idle":
+        idle_command(rest)
+    elif group == "apps" and rest[0] == "list":
+        print(json.dumps(apps_list(rest[1] if len(rest) > 1 else "en")))
+    elif group == "apps" and rest[0] == "names":
+        print(json.dumps(app_names(rest[1] if len(rest) > 1 else "en")))
+    elif group == "apps" and rest[0] == "set":
+        with locked():
+            apps_set(*rest[1:3])
+    elif group == "apps" and rest[0] == "open":
+        apps_open(rest[1], rest[2:])
+    elif group == "about":
+        print(json.dumps(about()))
+    else:
+        fail("usage: lucent-config outputs|input|idle|apps|about …")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except subprocess.CalledProcessError as error:
+        fail(f"{error.cmd[0]} failed: {(error.stderr or '').strip()}")
+    except (IndexError, ValueError, TypeError, OSError) as error:
+        fail(str(error))

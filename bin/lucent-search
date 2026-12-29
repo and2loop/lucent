@@ -1,0 +1,231 @@
+#!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Search files and folders under $HOME by name for Spotlight (lucent-search).
+
+    lucent-search search [-n N] -- word...   one JSON line with the best results and the total
+    lucent-search open -- PATH             open with the default app (gio)
+
+`fd` runs on demand (no index, no daemon). Hidden files, dependency folders and
+key material are never listed; symlinks are not followed and contents are not read.
+"""
+
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.join(os.environ.get("LUCENT_SHARE_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "share/lucent"), "lib"))
+import lucentlib  # noqa: E402
+from lucentlib import tx  # noqa: E402
+
+lucentlib.start(__file__)
+# Debian calls it fdfind; its own "fd" is another program.
+FD = shutil.which("fdfind") or "fd"
+GIO = "gio"
+NOTIFY = "notify-send"
+
+LIMIT = 6
+CAP = 600
+MAX_WORDS = 8
+MAX_LETTERS = 60
+CANDIDATE_LIMIT = 80
+DEADLINE = 2.0
+
+EXCLUDED = ("node_modules", "__pycache__", "venv", "/Android/Sdk")
+
+KEYS = ("secrets.h", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.p12", "*.pfx", "*.kdbx")
+
+VARIANTS = {
+    "a": "[aàáâäãå]", "e": "[eèéêë]", "i": "[iìíîï]", "o": "[oòóôöõ]", "u": "[uùúûü]",
+    "n": "[nñ]", "c": "[cç]", "y": "[yýÿ]",
+}
+
+KINDS = (
+    ("application-pdf", "pdf", "PDF"),
+    ("x-office-document", "doc docx odt rtf pages", "Document"),
+    ("x-office-spreadsheet", "xls xlsx ods csv tsv", "Spreadsheet"),
+    ("x-office-presentation", "ppt pptx odp key", "Presentation"),
+    ("image-x-generic", "png jpg jpeg gif webp svg heic avif bmp tif tiff xcf kra", "Image"),
+    ("video-x-generic", "mp4 mkv webm mov avi m4v", "Video"),
+    ("audio-x-generic", "mp3 flac ogg opus m4a wav aac", "Audio"),
+    ("package-x-generic", "zip tar gz xz zst bz2 7z rar jar apk deb rpm iso ova img", "Archive or disk image"),
+    ("text-x-script", "py java c h cpp hpp cc js ts tsx jsx kt rs go sh nix qml ino sql php rb lua", "Code"),
+    ("text-html", "html htm", "Web page"),
+    ("text-x-generic", "txt md markdown tex log json yaml yml toml xml ini conf", "Text"),
+)
+PER_EXTENSION = {ext: (iconName, kindName) for iconName, items, kindName in KINDS for ext in items.split()}
+
+def fold(text):
+    """Lowercase without accents."""
+    if text.isascii():
+        return text.lower()
+    decomposed = unicodedata.normalize("NFD", text)
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn").casefold()
+
+def words_of(args):
+    words = []
+    for argument in args:
+        for chunk in fold(argument).replace("\0", " ").split():
+            chunk = chunk[:MAX_LETTERS]
+            if chunk not in words:
+                words.append(chunk)
+    return words[:MAX_WORDS]
+
+def pattern(homeDir, word):
+    """fd expression (full path) for one word, always below the home directory."""
+    letters = "".join(VARIANTS.get(c, re.escape(c)) + r"\p{M}*" for c in word)
+    return "(?s)^" + re.escape(homeDir) + "/.*" + letters
+
+def order_fd(homeDir, words):
+    order = [FD, "--no-ignore", "--ignore-case", "--full-path", "--print0", "--color", "never",
+             "--ignore-contain", "CACHEDIR.TAG"]
+    for excluded in EXCLUDED:
+        order += ["--exclude", excluded]
+    for word in words[1:]:
+        order.append("--and=" + pattern(homeDir, word))
+    return order + ["--", pattern(homeDir, words[0]), homeDir]
+
+def run_fd(order):
+    """Raw fd output. fd dies with a cancelled search (SIGTERM)."""
+    child = subprocess.Popen(order, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def cancel(_signal, _frame):
+        child.kill()
+        os._exit(143)
+
+    previous = signal.signal(signal.SIGTERM, cancel)
+    try:
+        try:
+            outputName, _ = child.communicate(timeout=DEADLINE)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            outputName, _ = child.communicate()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return outputName
+
+def score(relative, words, is_folder):
+    """Higher is better. The name leads; the folder only helps."""
+    dirName, _, label = relative.rpartition("/")
+    base = fold(label)
+    path = fold(dirName)
+    root, dot, extension = base.rpartition(".")
+    if not dot or not root:
+        root, extension = base, ""
+    dots = 0.0
+    name_hits = 0
+    for word in words:
+        found_at = base.find(word)
+        if found_at < 0:
+            dots += 8 if re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", path) else 4
+            continue
+        name_hits += 1
+        before = base[found_at - 1] if found_at else ""
+        after = base[found_at + len(word):found_at + len(word) + 1]
+        dots += 40 if not before.isalnum() else 20
+        if word.isdigit() and (before.isdigit() or after.isdigit()):
+            dots -= 25
+        if word == extension:
+            dots += 10
+    if name_hits == len(words):
+        dots += 30
+    if root == " ".join(words):
+        dots += 60
+    elif root.startswith(words[0]):
+        dots += 10
+    if is_folder and name_hits:
+        dots += 5
+    dots -= 2 * relative.count("/")
+    dots -= len(base) * 0.1
+    return dots
+
+def recency_bonus(path, nowTime):
+    try:
+        days = (nowTime - os.lstat(path).st_mtime) / 86400
+    except OSError:
+        return 0
+    return 12 if days < 2 else 8 if days < 14 else 4 if days < 90 else 0
+
+def readable(dirName):
+    return dirName.replace("/", " › ") if dirName else tx("Carpeta personal", "Home")
+
+def describe(homeDir, relative, is_folder):
+    dirName, _, label = relative.rpartition("/")
+    if is_folder:
+        iconName, kindName = "folder", "Folder"
+    else:
+        extension = label.rpartition(".")[2].lower() if "." in label[1:] else ""
+        iconName, kindName = PER_EXTENSION.get(extension, ("text-x-generic", "File"))
+    return {"path": homeDir + "/" + relative, "label": label, "dirName": readable(dirName),
+            "isFolder": is_folder, "iconName": iconName, "kindName": kindName}
+
+def is_secret_name(label):
+    return any(fnmatch.fnmatchcase(label.lower(), pattern_) for pattern_ in KEYS)
+
+def search(homeDir, args, limit=LIMIT):
+    words = words_of(args)
+    if not homeDir or sum(len(p) for p in words) < 2:
+        return {"total": 0, "results": []}
+    prefix = homeDir + "/"
+    matches = []
+    for raw_path in run_fd(order_fd(homeDir, words)).split(b"\0"):
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not path.startswith(prefix):
+            continue
+        is_folder = path.endswith("/")
+        relative = path[len(prefix):].rstrip("/")
+        if is_secret_name(relative.rpartition("/")[2]):
+            continue
+        matches.append((score(relative, words, is_folder), relative, is_folder))
+    matches.sort(key=lambda e: (-e[0], e[1]))
+    nowTime = time.time()
+    ranked = [(p + recency_bonus(prefix + r, nowTime), r, c) for p, r, c in matches[:CANDIDATE_LIMIT]]
+    ranked.sort(key=lambda e: (-e[0], e[1]))
+    ranked += matches[CANDIDATE_LIMIT:]
+    return {"total": len(matches), "results": [describe(homeDir, r, c) for _, r, c in ranked[:limit]]}
+
+def notifyUser(heading, text):
+    subprocess.run([NOTIFY, "-a", "Spotlight", "-i", "dialog-error", "--", heading, text], check=False)
+
+def open(path):
+    label = os.path.basename(path.rstrip("/")) or path
+    if not os.path.isabs(path) or not os.path.exists(path):
+        notifyUser(tx("No se ha podido abrir “", "Could not open “") + label + "”",
+                   tx("Ya no está ahí: búscalo de nuevo.", "It is no longer there: search for it again."))
+        return 1
+    done = subprocess.run([GIO, "open", path], stdin=subprocess.DEVNULL, check=False,
+                          env=lucentlib.user_environment())
+    if done.returncode != 0:
+        notifyUser(tx("No se ha podido abrir “", "Could not open “") + label + "”",
+                   tx("Ninguna aplicación abre este tipo de archivo. Ctrl+Intro lo muestra en su carpeta.",
+                      "No app handles this file type. Press Ctrl+Enter to show it in its folder."))
+    return done.returncode
+
+def main(args):
+    order, remainder = (args[0], args[1:]) if args else ("", [])
+    limit = LIMIT
+    if remainder[:1] == ["-n"] and len(remainder) > 1 and remainder[1].isdigit():
+        limit, remainder = min(int(remainder[1]), CAP), remainder[2:]
+    if remainder[:1] == ["--"]:
+        remainder = remainder[1:]
+    if order == "search":
+        homeDir = os.environ.get("HOME", "").rstrip("/")
+        print(json.dumps(search(homeDir, remainder, limit)))
+        return 0
+    if order == "open" and len(remainder) == 1:
+        return open(remainder[0])
+    print("usage: lucent-search search [-n N] -- word… | open -- PATH", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
